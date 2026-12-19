@@ -211,7 +211,7 @@ $module = new FreePBX\modules\Failovercontrol($service);
 $method = new ReflectionMethod($module, 'configurationStatus');
 $method->setAccessible(true);
 $status = $method->invoke($module, $control);
-$assertSame('Control Enabled', $status['label'], 'Correct loaded enabled configuration should verify');
+$assertSame('Control Enabled', $status['label'], 'Correct loaded enabled configuration should verify: ' . $status['detail']);
 $macroOutput = $service->astman->responses['dialplan show macro-dialout-trunk']['Output'];
 $service->astman->responses['dialplan show macro-dialout-trunk']['Output'] = 'No such context';
 $assertSame('Configuration Error', $method->invoke($module, $control)['label'], 'Missing shared Core macro incorrectly verified');
@@ -230,7 +230,7 @@ $mutations = [
     'legacy timeout branch' => ['?failover:test_timeout_after_ringing)', '?failover:primary_result)'],
     'missing timeout label' => ['[test_timeout_after_ringing]', '[wrong_timeout_label]'],
     'unguarded timeout failover' => ['?primary_result:primary_result)', '?failover:primary_result)'],
-    'wrong SIP timeout target' => ['}?test_timeout)', '}?failover)'],
+    'wrong SIP timeout target' => ['?test_timeout:check_503)', '?failover:check_503)'],
     'missing cause collection' => ['HangupCauseClear()', 'NoOp(causes not cleared)'],
     'stale upstream result' => ['Set(DIALSTATUS=)', 'NoOp(result not cleared)'],
     'missing ringing guard' => [' & "${RINGTIME}" = ""', ''],

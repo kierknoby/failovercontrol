@@ -1,6 +1,6 @@
-# Failover Control 0.2.1 for FreePBX 17
+# Failover Control 0.3.0 for FreePBX 17
 
-> **Experimental:** Failover Control is under active development on 13 November 2026 and is not suitable for production systems.
+> **Experimental:** Failover Control is under active development on 19 December 2026 and is not suitable for production systems.
 
 Failover Control (`failovercontrol`) provides named FreePBX destinations which supervise a call through an existing PJSIP primary trunk. When a selected failure condition qualifies, the call passes once to an alternative trunk, Miscellaneous Destination or UK telephone number.
 
@@ -8,11 +8,11 @@ For example: **Inbound Route → Failover Control → Customer PBX trunk**, with
 
 ## Release Status
 
-Version 0.2.1 is a development milestone for further experimental testing. It is unsigned. Version 0.2.0 has been installed successfully on FreePBX 17 with Asterisk 22.10.1, and its administrative interface loads correctly. Live call handling still requires verification.
+Version 0.3.0 is a development milestone for further controlled integration testing. It is unsigned and is not a release or production-readiness claim. Version 0.2.0 has been installed successfully on FreePBX 17 with Asterisk 22.10.1, and its administrative interface loads correctly. Live call handling, version 0.3.0 installation and current platform compatibility remain to be verified.
 
 ## Compatibility
 
-The call-handling development target is FreePBX 17 with Asterisk 20 and a PJSIP primary trunk. Installation and administrative-interface loading have also been confirmed for 0.2.0 on Asterisk 22.10.1; this does not establish call-handling compatibility. FreePBX 16 has not been validated.
+The call-handling development target is FreePBX 17 with Asterisk 20 and a PJSIP primary trunk. Earlier version 0.2.0 installation and administrative-interface loading were confirmed on Asterisk 22.10.1; this does not establish version 0.3.0 or call-handling compatibility. FreePBX 16 has not been validated.
 
 ## Requirements
 
@@ -77,7 +77,7 @@ Only the selected destination type's fields are shown. Switching types preserves
 | Failover | Existing Miscellaneous Destination | Native `ext-miscdests` handoff to its saved dial target |
 | Failover | UK geographic/mobile number | Dialled through an existing eligible outbound route |
 
-The UK-number option accepts geographic `01`/`02` and mobile `071`-`075`, `077`-`079` numbers. The selected route must match the number, have enabled trunks and preserve the destination through route/trunk rewrites. Password-protected, time-conditioned, emergency and chained-destination routes are not supported.
+The UK-number option accepts geographic `01`/`02` and mobile `071`-`075`, `077`-`079` numbers. The selected route must match the number and have enabled trunk(s), none of which may be the failed primary trunk. Password-protected, time-conditioned, emergency and chained-destination routes are not supported. FreePBX Core controls route/trunk transformations, account prefixes and dialled digits; administrators must verify the selected route sends the intended number. Configuration status does not establish the final transmitted destination.
 
 Native targets use their existing FreePBX configuration. The primary trunk cannot also be its own failover trunk. UK-number and numeric Miscellaneous Destination targets are checked against local inbound DIDs to prevent obvious routing loops.
 
@@ -98,7 +98,7 @@ The UK number uses `Local/<number>@outrt-<route-id>/n`. Native trunk and Miscell
 
 ## Configuration Verification
 
-The page and `fwconsole failovercontrol:status` compare saved settings and current dependency metadata with the fingerprint in the active status extension. They also inspect the active control's ordered instructions, labels, selected destination and relevant Core dialplan dependencies.
+The page and `fwconsole failovercontrol:status` compare saved settings and current dependency metadata with the fingerprint in the active status extension. They also inspect the active control's ordered instructions, labels, selected destination and relevant Core dialplan dependencies. JSON status values are stable identifiers (`enabled`, `disabled`, `reload_required`, `configuration_error`, `unknown`, `not_configured`) and are accompanied by a human-readable label.
 
 **Control Enabled** and **Control Disabled** refer to the control itself. A control remains valid when no Inbound Route uses it. FreePBX destination references are reported where available, but the verifier does not prove that an Inbound Route points to the control or that a live call/carrier path works.
 
@@ -109,7 +109,7 @@ The page and `fwconsole failovercontrol:status` compare saved settings and curre
 - **Unknown:** Asterisk/AMI could not confirm the queried dialplan. Restore AMI access before relying on the status.
 - **No fallback call:** confirm failover is enabled, Apply Config has completed, and the actual `DIALSTATUS`, technology cause and ringing state meet a selected condition.
 
-Use [Technical Notes](docs/TECHNICAL.md) for the failure allowlist and [Live Testing](docs/LIVE_TESTING.md) for read-only inspection commands, controlled calls and rollback.
+Use [Technical Notes](docs/TECHNICAL.md) for the failure allowlist and [Live Testing](docs/LIVE_TESTING.md) for read-only inspection commands, controlled calls and rollback. The current development matrix is FreePBX 17 with Asterisk 20 and Asterisk 22; actual parser, signalling, caller-ID, DID preservation, two-way audio and recovery tests remain operator-led and uncompleted.
 
 ## Current Limitations
 

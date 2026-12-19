@@ -88,49 +88,67 @@ class Failovercontrol implements \BMO
 
     public function showPage(): string
     {
-        if (!Schema::isReady($this->db())) {
-            return '<div class="alert alert-danger">Failover Control database tables are missing. Reinstall or repair the module.</div>';
-        }
+        try {
+            if (!Schema::isReady($this->db())) {
+                return '<div class="alert alert-danger">Failover Control database tables are incomplete. Reinstall or repair the module.</div>';
+            }
 
-        $id = (string) ($_REQUEST['id'] ?? '');
-        $control = $id !== '' ? $this->repository()->find($id) : null;
-        $formId = $control['id'] ?? ($id !== '' ? $id : Repository::newId());
-        $controls = $this->repository()->all();
-        $trunkNames = [];
-        foreach ($this->pjsipTrunks() as $trunk) {
-            $trunkNames[(string) $trunk['trunkid']] = (string) ($trunk['name'] ?: $trunk['channelid']);
-        }
-        $statuses = [];
-        foreach ($controls as $item) {
-            $statuses[$item['id']] = $this->configurationStatus($item);
-        }
+            $id = (string) ($_REQUEST['id'] ?? '');
+            $control = $id !== '' ? $this->repository()->find($id) : null;
+            $formId = $control['id'] ?? ($id !== '' ? $id : Repository::newId());
+            $controls = $this->repository()->all();
+            $trunks = $this->pjsipTrunks();
+            $trunkNames = [];
+            foreach ($trunks as $trunk) {
+                $trunkNames[(string) $trunk['trunkid']] = (string) ($trunk['name'] ?: $trunk['channelid']);
+            }
+            $statuses = [];
+            foreach ($controls as $item) {
+                $statuses[$item['id']] = $this->configurationStatus($item);
+            }
 
-        return load_view(__DIR__ . '/views/main.php', [
-            'controls' => $controls,
-            'control' => $control,
-            'formId' => $formId,
-            'trunks' => $this->pjsipTrunks(),
-            'failoverTrunks' => $this->failoverTrunks(),
-            'miscDestinations' => $this->miscDestinations(),
-            'trunkNames' => $trunkNames,
-            'routes' => $this->outboundRoutes(),
-            'statuses' => $statuses,
-            'csrfToken' => $this->createCsrfToken(),
-            'notice' => $this->consumeNotice(),
-            'status' => $control !== null ? $this->configurationStatus($control) : null,
-        ]);
+            return load_view(__DIR__ . '/views/main.php', [
+                'controls' => $controls,
+                'control' => $control,
+                'formId' => $formId,
+                'trunks' => $trunks,
+                'failoverTrunks' => $this->failoverTrunks(),
+                'miscDestinations' => $this->miscDestinations(),
+                'trunkNames' => $trunkNames,
+                'routes' => $this->outboundRoutes(),
+                'statuses' => $statuses,
+                'csrfToken' => $this->createCsrfToken(),
+                'notice' => $this->consumeNotice(),
+                'status' => $control !== null ? ($statuses[$control['id']] ?? ['label' => 'Unknown', 'detail' => 'Configuration could not be verified.', 'class' => 'default']) : null,
+            ]);
+        } catch (Throwable $exception) {
+            return '<div class="alert alert-danger">Failover Control could not load its configuration. Check database and FreePBX dependency availability.</div>';
+        }
     }
 
     public function getControlStatuses(): array
     {
         $results = [];
-        foreach ($this->repository()->all() as $control) {
+        try {
+            $controls = $this->repository()->all();
+        } catch (Throwable $exception) {
+            return [[
+                'id' => null,
+                'name' => 'Failover Control',
+                'enabled' => 'unknown',
+                'status' => 'unknown',
+                'label' => 'Unknown',
+                'detail' => 'The controls table could not be read.',
+            ]];
+        }
+        foreach ($controls as $control) {
             $status = $this->configurationStatus($control);
             $results[] = [
                 'id' => $control['id'],
                 'name' => $control['name'],
                 'enabled' => (int) $control['enabled'] === 1 ? 'yes' : 'no',
-                'status' => $status['label'],
+                'status' => $this->machineStatusValue($status['label']),
+                'label' => $status['label'],
                 'detail' => $status['detail'],
             ];
         }
@@ -147,8 +165,39 @@ class Failovercontrol implements \BMO
         if (!is_array($trunk) || strtolower((string) ($trunk['tech'] ?? '')) !== 'pjsip' || FailoverPolicy::isTrunkDisabled($trunk['disabled'] ?? '')) {
             throw new RuntimeException('The selected primary trunk is not a valid PJSIP trunk.');
         }
+        $input['primary_trunk_id'] = (string) (int) $trunkId;
 
-        if (!empty($input['enabled'])) {
+        $input['enabled'] = isset($input['enabled']) && (string) $input['enabled'] === '1' ? '1' : '0';
+        foreach (['on_unavailable', 'on_busy', 'on_no_answer'] as $condition) {
+            if (array_key_exists($condition, $input) && (!is_scalar($input[$condition]) || !in_array((string) $input[$condition], ['0', '1'], true))) {
+                throw new RuntimeException('Malformed ' . str_replace('_', ' ', $condition) . ' value.');
+            }
+            $input[$condition] = isset($input[$condition]) && (string) $input[$condition] === '1' ? '1' : '0';
+        }
+        foreach (['enabled', 'primary_trunk_id', 'failover_type', 'failover_trunk_id', 'failover_misc_destination_id'] as $field) {
+            if (array_key_exists($field, $input) && !is_scalar($input[$field])) {
+                throw new RuntimeException('Malformed ' . str_replace('_', ' ', $field) . ' value.');
+            }
+        }
+        if (array_key_exists('enabled', $input) && !in_array((string) $input['enabled'], ['0', '1'], true)) {
+            throw new RuntimeException('Malformed enabled value.');
+        }
+        $type = is_scalar($input['failover_type'] ?? 'number') ? (string) ($input['failover_type'] ?? 'number') : '';
+        if ($type === 'number') {
+            $input['failover_destination_id'] = '';
+            unset($input['failover_trunk_id'], $input['failover_misc_destination_id']);
+        } elseif ($type === 'trunk') {
+            $input['failover_destination_id'] = $input['failover_trunk_id'] ?? $input['failover_destination_id'] ?? '';
+            $input['failover_number'] = '';
+            $input['outbound_route_id'] = '';
+            unset($input['failover_misc_destination_id']);
+        } elseif ($type === 'misc_destination') {
+            $input['failover_destination_id'] = $input['failover_misc_destination_id'] ?? $input['failover_destination_id'] ?? '';
+            $input['failover_number'] = '';
+            $input['outbound_route_id'] = '';
+            unset($input['failover_trunk_id']);
+        }
+        if ($input['enabled'] === '1') {
             $this->validateEnabledFailover($input);
         }
 
@@ -157,11 +206,15 @@ class Failovercontrol implements \BMO
 
     private function toggleControl(string $id, bool $enabled): void
     {
+        $this->assertValidControlId($id);
         $control = $this->repository()->find($id);
         if ($control === null) {
             throw new RuntimeException('The selected control no longer exists.');
         }
         if ($enabled) {
+            if (!FailoverPolicy::hasFailureCondition($control)) {
+                throw new RuntimeException('Enable at least one failure condition before enabling failover.');
+            }
             $trunk = $this->FreePBX->Core()->getTrunkByID((int) $control['primary_trunk_id']);
             if (!is_array($trunk) || strtolower((string) ($trunk['tech'] ?? '')) !== 'pjsip' || FailoverPolicy::isTrunkDisabled($trunk['disabled'] ?? '')) {
                 throw new RuntimeException('A valid, enabled PJSIP primary trunk is required before enabling failover.');
@@ -174,11 +227,11 @@ class Failovercontrol implements \BMO
 
     private function deleteControl(string $id): void
     {
+        $this->assertValidControlId($id);
         $control = $this->repository()->find($id);
         if ($control === null) {
             throw new RuntimeException('The selected control no longer exists.');
         }
-
         $destination = 'app-failovercontrol,' . $id . ',1';
         $references = $this->FreePBX->Destinations()->getAllInUseDestinations([$destination]);
         if (!empty($references)) {
@@ -207,13 +260,37 @@ class Failovercontrol implements \BMO
         return false;
     }
 
+    private function assertValidControlId(string $id): void
+    {
+        if (preg_match('/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i', $id) !== 1) {
+            throw new RuntimeException('The selected control identifier is invalid.');
+        }
+    }
+
     private function configurationStatus(array $control): array
     {
+        try {
+            return $this->resolveConfigurationStatus($control);
+        } catch (Throwable $exception) {
+            return ['label' => 'Unknown', 'detail' => 'A configuration dependency could not be verified. Check FreePBX, database and AMI availability.', 'class' => 'default'];
+        }
+    }
+
+    private function resolveConfigurationStatus(array $control): array
+    {
+        $controlId = (string) ($control['id'] ?? '');
+        if (preg_match('/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i', $controlId) !== 1) {
+            return ['label' => 'Configuration Error', 'detail' => 'The control identifier is invalid.', 'class' => 'danger'];
+        }
         if (empty($control['primary_trunk_id'])) {
-            return ['label' => 'Not Configured', 'detail' => 'A PJSIP primary trunk is required.', 'class' => 'warning'];
+            return ['label' => 'Configuration Error', 'detail' => 'A PJSIP primary trunk is required.', 'class' => 'danger'];
         }
 
-        $trunk = $this->FreePBX->Core()->getTrunkByID((int) $control['primary_trunk_id']);
+        $trunkId = filter_var($control['primary_trunk_id'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($trunkId === false) {
+            return ['label' => 'Configuration Error', 'detail' => 'The configured primary trunk identifier is invalid.', 'class' => 'danger'];
+        }
+        $trunk = $this->FreePBX->Core()->getTrunkByID($trunkId);
         if (!is_array($trunk) || strtolower((string) ($trunk['tech'] ?? '')) !== 'pjsip' || FailoverPolicy::isTrunkDisabled($trunk['disabled'] ?? '')) {
             return ['label' => 'Configuration Error', 'detail' => 'The configured PJSIP trunk is missing.', 'class' => 'danger'];
         }
@@ -344,10 +421,17 @@ class Failovercontrol implements \BMO
         }
         if ((int) $control['enabled'] === 1 && $failoverType === 'number') {
             $activeRoute = $this->amiOutput($routeResponse);
-            $expectedPattern = $number !== null
-                ? $this->matchingActiveRoutePattern((int) $control['outbound_route_id'], $number)
-                : null;
-            if ($expectedPattern === null || strpos($activeRoute, $expectedPattern) === false) {
+            $matchingPatterns = $number !== null
+                ? $this->matchingActiveRoutePatterns((int) $control['outbound_route_id'], $number)
+                : [];
+            $routeBranchPresent = false;
+            foreach ($matchingPatterns as $expectedPattern) {
+                if ($this->activeRouteHasPatternBranch($activeRoute, $expectedPattern)) {
+                    $routeBranchPresent = true;
+                    break;
+                }
+            }
+            if (!$routeBranchPresent) {
                 return ['label' => 'Reload Required', 'detail' => 'The configured failover number pattern is not present in the active outbound route.', 'class' => 'warning'];
             }
             $hasActiveRouteTrunk = false;
@@ -356,7 +440,7 @@ class Failovercontrol implements \BMO
                 if (!is_array($routeTrunk) || FailoverPolicy::isTrunkDisabled($routeTrunk['disabled'] ?? '')) {
                     continue;
                 }
-                if (strpos($activeRoute, 'Gosub(macro-dialout-trunk,s,1(' . (int) $routeTrunkId . ',') !== false) {
+                if ($this->activeRouteHasTrunkInvocation($activeRoute, (int) $routeTrunkId)) {
                     $hasActiveRouteTrunk = true;
                     break;
                 }
@@ -370,7 +454,10 @@ class Failovercontrol implements \BMO
             ? ' FreePBX destination references: ' . implode(', ', $references) . '.'
             : ' No FreePBX destination references were found; an unused control remains valid.';
         if ((int) $control['enabled'] === 1) {
-            return ['label' => 'Control Enabled', 'detail' => 'Control configuration matches saved settings and the active Asterisk dialplan. Inbound route usage is not verified. End-to-end calling has not been tested.' . $referenceDetail, 'class' => 'success'];
+            $numberDetail = $failoverType === 'number'
+                ? ' Core controls final route/trunk transformations; the transmitted destination is not verified.'
+                : '';
+            return ['label' => 'Control Enabled', 'detail' => 'Control configuration matches saved settings and the active Asterisk dialplan. Inbound route usage is not verified. End-to-end calling has not been tested.' . $numberDetail . $referenceDetail, 'class' => 'success'];
         }
 
         return ['label' => 'Control Disabled', 'detail' => 'Control configuration matches saved settings and the active Asterisk dialplan; primary routing only. Inbound route usage is not verified. End-to-end calling has not been tested.' . $referenceDetail, 'class' => 'default'];
@@ -383,6 +470,19 @@ class Failovercontrol implements \BMO
             return implode("\n", array_map('strval', $output));
         }
         return is_string($output) ? $output : '';
+    }
+
+    private function machineStatusValue(string $label): string
+    {
+        return match ($label) {
+            'Control Enabled' => 'enabled',
+            'Control Disabled' => 'disabled',
+            'Reload Required' => 'reload_required',
+            'Configuration Error' => 'configuration_error',
+            'Unknown' => 'unknown',
+            'Not Configured' => 'configuration_error',
+            default => 'unknown',
+        };
     }
 
     private function pjsipTrunks(): array
@@ -406,7 +506,10 @@ class Failovercontrol implements \BMO
     private function miscDestinations(): array
     {
         $destinations = $this->FreePBX->Destinations()->getModuleDestinations('miscdests');
-        return array_values(array_filter(is_array($destinations) ? $destinations : [], static function (array $destination): bool {
+        return array_values(array_filter(is_array($destinations) ? $destinations : [], static function ($destination): bool {
+            if (!is_array($destination)) {
+                return false;
+            }
             return preg_match('/^ext-miscdests,[1-9][0-9]*,1$/', (string) ($destination['destination'] ?? '')) === 1;
         }));
     }
@@ -419,19 +522,26 @@ class Failovercontrol implements \BMO
 
         $type = (string) ($control['failover_type'] ?? 'number');
         if ($type === 'number') {
-            $number = FailoverPolicy::normaliseUkTelephoneNumber((string) ($control['failover_number'] ?? ''));
-            $routeId = (int) ($control['outbound_route_id'] ?? 0);
-            if ($number === null || $routeId < 1 || !$this->outboundRouteReady($routeId, $number)) {
-                throw new RuntimeException('Select a UK geographic/mobile number and an outbound route which matches it and has an enabled trunk.');
+            $numberValue = $control['failover_number'] ?? '';
+            $routeValue = $control['outbound_route_id'] ?? null;
+            $number = is_scalar($numberValue) ? FailoverPolicy::normaliseUkTelephoneNumber((string) $numberValue) : null;
+            $routeId = is_scalar($routeValue) ? filter_var((string) $routeValue, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) : false;
+            $trunkValue = $control['primary_trunk_id'] ?? null;
+            $trunkId = is_scalar($trunkValue) ? filter_var((string) $trunkValue, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) : false;
+            if ($number === null || $routeId === false || $trunkId === false) {
+                throw new RuntimeException('Select a valid UK geographic/mobile number and outbound route.');
             }
-            if ($this->isLocalInboundNumber($number)) {
+            if (!FailoverPolicy::outboundRouteEligible($routeId, $number, $trunkId, $this->FreePBX->Core())) {
+                throw new RuntimeException('The selected outbound route must match the UK number, use enabled trunks, and exclude the primary trunk. Password-protected, time-conditioned, emergency and chained-destination routes are not supported. Core controls the final number transformation; verify the route rules send the intended destination.');
+            }
+            if (FailoverPolicy::matchesLocalInboundDid($number, $this->FreePBX->Core())) {
                 throw new RuntimeException('The failover number matches an inbound DID on this system and could create a routing loop.');
             }
             return;
         }
 
         $destinationId = $this->selectedFailoverDestinationId($control, $type);
-        if ($destinationId === '' || !ctype_digit($destinationId) || (int) $destinationId < 1) {
+        if ($destinationId === '' || !ctype_digit($destinationId) || filter_var($destinationId, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) === false) {
             throw new RuntimeException('Select an existing failover destination.');
         }
         if ($type === 'trunk') {
@@ -455,7 +565,7 @@ class Failovercontrol implements \BMO
             throw new RuntimeException('Select an existing, configured Miscellaneous Destination.');
         }
         $number = FailoverPolicy::normaliseUkTelephoneNumber((string) $destination['destdial']);
-        if ($number !== null && $this->isLocalInboundNumber($number)) {
+        if ($number !== null && FailoverPolicy::matchesLocalInboundDid($number, $this->FreePBX->Core())) {
             throw new RuntimeException('The Miscellaneous Destination dials a local inbound DID and could create a routing loop.');
         }
     }
@@ -513,7 +623,10 @@ class Failovercontrol implements \BMO
     {
         $type = (string) ($control['failover_type'] ?? 'number');
         if ($type === 'number') {
-            return strpos($output, 'Local/' . $control['failover_number'] . '@outrt-' . (int) $control['outbound_route_id'] . '/n') !== false;
+            $number = FailoverPolicy::normaliseUkTelephoneNumber((string) ($control['failover_number'] ?? ''));
+            $routeId = filter_var((string) ($control['outbound_route_id'] ?? ''), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            return $number !== null && $routeId !== false
+                && strpos($output, 'Local/' . $number . '@outrt-' . $routeId . '/n') !== false;
         }
         $destinationId = $this->selectedFailoverDestinationId($control, $type);
         if ($destinationId === '' || !ctype_digit($destinationId) || (int) $destinationId < 1) {
@@ -544,6 +657,9 @@ class Failovercontrol implements \BMO
         $nativeDestination = 'ext-miscdests,' . $id . ',1';
         $registered = false;
         foreach (is_array($nativeDestinations) ? $nativeDestinations : [] as $candidate) {
+            if (!is_array($candidate)) {
+                continue;
+            }
             if ((string) ($candidate['destination'] ?? '') === $nativeDestination) {
                 $registered = true;
                 break;
@@ -560,7 +676,10 @@ class Failovercontrol implements \BMO
         if (isset($destination['id'])) {
             return $destination;
         }
-        return isset($destination[0]) && is_array($destination[0]) ? $destination[0] : null;
+        if (isset($destination[0]) && is_array($destination[0]) && (int) ($destination[0]['id'] ?? 0) === $id) {
+            return $destination[0];
+        }
+        return null;
     }
 
     private function outboundRoutes(): array
@@ -569,57 +688,17 @@ class Failovercontrol implements \BMO
         return is_array($routes) ? $routes : [];
     }
 
-    private function outboundRouteReady(int $routeId, string $number): bool
+    private function matchingActiveRoutePatterns(int $routeId, string $number): array
     {
-        $selectedRoute = null;
-        foreach ($this->outboundRoutes() as $route) {
-            if ((int) ($route['route_id'] ?? 0) === $routeId) {
-                $selectedRoute = $route;
-                break;
-            }
+        $patterns = [];
+        $routePatterns = $this->FreePBX->Core()->getRoutePatternsByID($routeId);
+        if (!is_array($routePatterns)) {
+            return [];
         }
-        if (!is_array($selectedRoute)
-            || trim((string) ($selectedRoute['password'] ?? '')) !== ''
-            || !empty($selectedRoute['time_group_id'])
-            || !empty($selectedRoute['emergency_route'])
-            || trim((string) ($selectedRoute['dest'] ?? '')) !== '') {
-            return false;
-        }
-        if (!FailoverPolicy::routePreservesUkDestination($routeId, $number, $this->FreePBX->Core())) {
-            return false;
-        }
-
-        $numberMatchesRoute = false;
-        foreach ($this->FreePBX->Core()->getRoutePatternsByID($routeId) as $pattern) {
-            if (!empty($pattern['match_cid'])) {
+        foreach ($routePatterns as $pattern) {
+            if (!is_array($pattern)) {
                 continue;
             }
-            $dialPattern = (string) ($pattern['match_pattern_prefix'] ?? '') . (string) ($pattern['match_pattern_pass'] ?? '');
-            if (FailoverPolicy::matchesAsteriskPattern($number, $dialPattern)) {
-                $numberMatchesRoute = true;
-                break;
-            }
-        }
-        if (!$numberMatchesRoute) {
-            return false;
-        }
-
-        $trunkIds = $this->FreePBX->Core()->getRouteTrunksByID($routeId);
-        if (!is_array($trunkIds) || !$trunkIds) {
-            return false;
-        }
-        foreach ($trunkIds as $trunkId) {
-            $trunk = $this->FreePBX->Core()->getTrunkByID((int) $trunkId);
-            if (is_array($trunk) && !FailoverPolicy::isTrunkDisabled($trunk['disabled'] ?? '')) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private function matchingActiveRoutePattern(int $routeId, string $number): ?string
-    {
-        foreach ($this->FreePBX->Core()->getRoutePatternsByID($routeId) as $pattern) {
             if (!empty($pattern['match_cid'])) {
                 continue;
             }
@@ -630,10 +709,30 @@ class Failovercontrol implements \BMO
                 ? (string) ($formatted['dial_pattern'] ?? '')
                 : (string) ($pattern['match_pattern_prefix'] ?? '') . (string) ($pattern['match_pattern_pass'] ?? '');
             if ($dialPattern !== '' && FailoverPolicy::matchesAsteriskPattern($number, $dialPattern)) {
-                return $dialPattern;
+                $patterns[] = $dialPattern;
             }
         }
-        return null;
+        return array_values(array_unique($patterns));
+    }
+
+    private function activeRouteHasPatternBranch(string $activeRoute, string $pattern): bool
+    {
+        foreach (preg_split('/\r?\n/', $activeRoute) ?: [] as $line) {
+            if (preg_match("/^\\s*(?:'" . preg_quote($pattern, '/') . "'\\s*=>|\"" . preg_quote($pattern, '/') . "\"\\s*=>)/", $line) === 1) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private function activeRouteHasTrunkInvocation(string $activeRoute, int $trunkId): bool
+    {
+        foreach (preg_split('/\r?\n/', $activeRoute) ?: [] as $line) {
+            if (preg_match('/^\s*(?:\'[^\']+\'|"[^"]+")\s*=>.*Gosub\(macro-dialout-trunk,s,1\(' . $trunkId . ',/', $line) === 1) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private function activeFailurePolicyMatches(string $output, array $control): bool
@@ -665,11 +764,21 @@ class Failovercontrol implements \BMO
         $add('GotoIf($[${REGEX("^[+]?[0-9]+$" ${FROM_DID})} != 1]?invalid_did)');
         $add('GotoIf($["${FC_DID}" != "${FROM_DID}"]?invalid_did)');
         if ((int) $control['ring_timeout'] > 0) {
+            $add('Set(FC_PRIOR_RING_TIMER=${TRUNK_RING_TIMER})');
             $add('Set(TRUNK_RING_TIMER=' . (int) $control['ring_timeout'] . ')');
         }
+        $add('Set(RINGTIME=)');
         $add('Set(DIALSTATUS=)');
+        $add('Set(FC_TECH_CAUSE=)');
+        $add('Set(FC_AST_CAUSE=)');
+        $add('Set(FC_PEERS=)');
+        $add('Set(FC_PEER=)');
         $add('HangupCauseClear()');
+        $add('NoOp(FAILOVERCONTROL:' . $control['id'] . ':primary-attempt:UID:${UNIQUEID})');
         $add('Gosub(macro-dialout-trunk,s,1(' . (int) $control['primary_trunk_id'] . ',${FC_DID},,on))');
+        if ((int) $control['ring_timeout'] > 0) {
+            $add('Set(TRUNK_RING_TIMER=${FC_PRIOR_RING_TIMER})');
+        }
         $add('GotoIf($["${DIALSTATUS}" = "ANSWER"]?done)');
         $conditions = FailoverPolicy::selectedFailureConditions($control);
         $unavailable = in_array('unavailable', $conditions, true);
@@ -681,20 +790,40 @@ class Failovercontrol implements \BMO
                 }
             }
             if (in_array('busy', $conditions, true)) {
-                $add('GotoIf($["${DIALSTATUS}" = "BUSY"]?failover)');
+                $add('GotoIf($["${DIALSTATUS}" = "BUSY"]?test_busy)');
             }
             if ($noAnswer && !$unavailable) {
-                $add('GotoIf($["${DIALSTATUS}" = "NOANSWER"]?failover)');
+                $add('GotoIf($["${DIALSTATUS}" = "NOANSWER"]?test_no_answer)');
             }
             $add('Goto(primary_result)');
+            if (in_array('busy', $conditions, true)) {
+                $add('Set(FC_PEERS=${HANGUPCAUSE_KEYS()})', 'test_busy');
+                $add('GotoIf($["${FC_PEERS}" = ""]?failover)');
+                $add('GotoIf(${REGEX("^[^,]+$" ${FC_PEERS})}?read_busy_tech_cause:primary_result)');
+                $add('Set(FC_TECH_CAUSE=${TOUPPER(${HANGUPCAUSE(${FC_PEERS},tech)})})', 'read_busy_tech_cause');
+                $add('GotoIf(${REGEX("SIP (401|403|603)" ${FC_TECH_CAUSE})}?primary_result:failover)');
+            }
+            if ($noAnswer && !$unavailable) {
+                $add('Set(FC_PEERS=${HANGUPCAUSE_KEYS()})', 'test_no_answer');
+                $add('GotoIf($["${FC_PEERS}" = ""]?failover)');
+                $add('GotoIf(${REGEX("^[^,]+$" ${FC_PEERS})}?read_no_answer_tech_cause:primary_result)');
+                $add('Set(FC_TECH_CAUSE=${TOUPPER(${HANGUPCAUSE(${FC_PEERS},tech)})})', 'read_no_answer_tech_cause');
+                $add('GotoIf(${REGEX("SIP (401|403|603)" ${FC_TECH_CAUSE})}?primary_result:failover)');
+            }
             if ($unavailable) {
                 $add('Set(FC_PEERS=${HANGUPCAUSE_KEYS()})', 'test_unavailable');
-                $add('Set(FC_PEER=${CUT(FC_PEERS,\\,,1)})');
-                $add('GotoIf($["${FC_PEER}" = ""]?cause_only)');
-                $add('Set(FC_TECH_CAUSE=${HANGUPCAUSE(${FC_PEER},tech)})');
-                $add('GotoIf(${REGEX("SIP 408" ${FC_TECH_CAUSE})}?test_timeout)');
-                $add('GotoIf(${REGEX("SIP (503|504)" ${FC_TECH_CAUSE})}?failover)');
-                $add('Set(FC_AST_CAUSE=${HANGUPCAUSE})', 'cause_only');
+                $add('GotoIf($["${FC_PEERS}" = ""]?cause_only)');
+                $add('GotoIf(${REGEX("^[^,]+$" ${FC_PEERS})}?read_tech_cause:primary_result)');
+                $add('Set(FC_TECH_CAUSE=${TOUPPER(${HANGUPCAUSE(${FC_PEERS},tech)})})', 'read_tech_cause');
+                $add('GotoIf(${REGEX("SIP (401|403|603)" ${FC_TECH_CAUSE})}?explicit_rejection)');
+                $add('GotoIf(${REGEX("SIP 408" ${FC_TECH_CAUSE})}?test_timeout:check_503)');
+                $add('GotoIf(${REGEX("SIP (503|504)" ${FC_TECH_CAUSE})}?failover:check_unknown_sip)', 'check_503');
+                $add('GotoIf(${REGEX("SIP [0-9][0-9][0-9]" ${FC_TECH_CAUSE})}?unknown_sip_response:cause_only)', 'check_unknown_sip');
+                $add('Goto(primary_result)', 'explicit_rejection');
+                $add('GotoIf($["${DIALSTATUS}" = "BUSY"]?' . (in_array('busy', $conditions, true) ? 'failover' : 'check_unknown_noanswer') . ')', 'unknown_sip_response');
+                $add('GotoIf($["${DIALSTATUS}" = "NOANSWER"]?' . ($noAnswer ? 'failover' : 'primary_result') . ':primary_result)', 'check_unknown_noanswer');
+                $add('Goto(numeric_cause_check)', 'cause_only');
+                $add('Set(FC_AST_CAUSE=${HANGUPCAUSE})', 'numeric_cause_check');
                 $add('GotoIf($["${DIALSTATUS}" = "NOANSWER" & "${FC_AST_CAUSE}" = "18" & "${RINGTIME}" = ""]?failover)');
                 $add('GotoIf($["${DIALSTATUS}" = "CHANUNAVAIL" & "${FC_AST_CAUSE}" = "20"]?failover)');
                 $add('GotoIf($["${DIALSTATUS}" = "CHANUNAVAIL" & ("${FC_AST_CAUSE}" = "38" | "${FC_AST_CAUSE}" = "41")]?failover)');
@@ -734,14 +863,7 @@ class Failovercontrol implements \BMO
 
     private function isLocalInboundNumber(string $number): bool
     {
-        foreach ($this->FreePBX->Core()->getAllDIDs() as $did) {
-            $pattern = (string) ($did['extension'] ?? '');
-            $normalisedDid = FailoverPolicy::normaliseUkTelephoneNumber($pattern);
-            if ($normalisedDid === $number || FailoverPolicy::matchesAsteriskPattern($number, $pattern)) {
-                return true;
-            }
-        }
-        return false;
+        return FailoverPolicy::matchesLocalInboundDid($number, $this->FreePBX->Core());
     }
 
     private function repository(): Repository

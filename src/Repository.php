@@ -29,14 +29,14 @@ final class Repository
 
     public function save(array $input, bool $isNew = false): string
     {
-        $name = trim((string) ($input['name'] ?? ''));
-        $description = trim((string) ($input['description'] ?? ''));
-        $trunkId = trim((string) ($input['primary_trunk_id'] ?? ''));
-        $routeId = trim((string) ($input['outbound_route_id'] ?? ''));
-        $failoverType = trim((string) ($input['failover_type'] ?? 'number'));
-        $failoverDestinationId = trim((string) ($input['failover_destination_id'] ?? ''));
-        $number = trim((string) ($input['failover_number'] ?? ''));
-        $ringTimeout = trim((string) ($input['ring_timeout'] ?? '0'));
+        $name = self::stringField($input, 'name');
+        $description = self::stringField($input, 'description');
+        $trunkId = self::stringField($input, 'primary_trunk_id');
+        $failoverType = self::stringField($input, 'failover_type', 'number');
+        $failoverDestinationId = '';
+        $routeId = $failoverType === 'number' ? self::stringField($input, 'outbound_route_id') : '';
+        $number = $failoverType === 'number' ? self::stringField($input, 'failover_number') : '';
+        $ringTimeout = self::stringField($input, 'ring_timeout', '0');
 
         if (!in_array($failoverType, ['number', 'trunk', 'misc_destination'], true)) {
             throw new InvalidArgumentException('Select a supported failover destination type.');
@@ -54,11 +54,13 @@ final class Repository
             throw new InvalidArgumentException('Select a valid outbound route.');
         }
         if ($failoverType === 'trunk') {
-            $failoverDestinationId = trim((string) ($input['failover_trunk_id'] ?? $failoverDestinationId));
+            $failoverDestinationId = array_key_exists('failover_trunk_id', $input)
+                ? self::stringField($input, 'failover_trunk_id')
+                : self::stringField($input, 'failover_destination_id');
         } elseif ($failoverType === 'misc_destination') {
-            $failoverDestinationId = trim((string) ($input['failover_misc_destination_id'] ?? $failoverDestinationId));
-        } else {
-            $failoverDestinationId = '';
+            $failoverDestinationId = array_key_exists('failover_misc_destination_id', $input)
+                ? self::stringField($input, 'failover_misc_destination_id')
+                : self::stringField($input, 'failover_destination_id');
         }
         if ($failoverType !== 'number' && $failoverDestinationId !== ''
             && (!ctype_digit($failoverDestinationId) || (int) $failoverDestinationId < 1)) {
@@ -86,7 +88,7 @@ final class Repository
             throw new InvalidArgumentException('Enable at least one failure condition before enabling failover.');
         }
 
-        $id = trim((string) ($input['id'] ?? ''));
+        $id = self::stringField($input, 'id');
         if ($id === '') {
             $id = self::newId();
             $isNew = true;
@@ -159,7 +161,24 @@ final class Repository
 
     private static function checkbox(array $input, string $key): int
     {
-        return isset($input[$key]) && (string) $input[$key] === '1' ? 1 : 0;
+        if (!array_key_exists($key, $input)) {
+            return 0;
+        }
+        if (!is_scalar($input[$key]) || !in_array((string) $input[$key], ['0', '1'], true)) {
+            throw new InvalidArgumentException('Malformed ' . str_replace('_', ' ', $key) . ' value.');
+        }
+        return (string) $input[$key] === '1' ? 1 : 0;
+    }
+
+    private static function stringField(array $input, string $key, string $default = ''): string
+    {
+        if (!array_key_exists($key, $input)) {
+            return $default;
+        }
+        if (!is_scalar($input[$key])) {
+            throw new InvalidArgumentException('Malformed ' . str_replace('_', ' ', $key) . ' value.');
+        }
+        return trim((string) $input[$key]);
     }
 
     public static function newId(): string

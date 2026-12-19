@@ -2,8 +2,8 @@
 <module>
   <rawname>failovercontrol</rawname>
   <name>Failover Control</name>
-  <version>0.2.1</version>
-  <publisher>Failover Control contributors</publisher>
+  <version>0.3.0</version>
+  <publisher>20 Telecom Ltd (trading as FreePBX UK)</publisher>
   <license>GPLv3+</license>
   <licenselink>https://www.gnu.org/licenses/gpl-3.0.txt</licenselink>
   <category>Applications</category>

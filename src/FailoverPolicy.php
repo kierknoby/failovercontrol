@@ -5,7 +5,7 @@ namespace FailoverControl;
 
 final class FailoverPolicy
 {
-    public const MODULE_VERSION = '0.2.1';
+    public const MODULE_VERSION = '0.3.0';
 
     public static function normaliseUkTelephoneNumber(string $number): ?string
     {
@@ -41,23 +41,37 @@ final class FailoverPolicy
 
         $dialStatus = strtoupper($dialStatus);
         $conditions = self::selectedFailureConditions($settings);
+        if (is_string($technologyCause)) {
+            $technologyCause = strtoupper($technologyCause);
+        }
+        $hasTechnologyResponse = is_string($technologyCause)
+            && preg_match('/\bSIP \d{3}\b/', $technologyCause) === 1;
+
+        // Explicit rejection must not be reclassified by conflicting numeric causes.
+        if (is_string($technologyCause)
+            && preg_match('/\bSIP (?:401|403|603)\b/', $technologyCause) === 1) {
+            return false;
+        }
 
         if (in_array('unavailable', $conditions, true)) {
             if (in_array($dialStatus, ['CHANUNAVAIL', 'CONGESTION', 'NOANSWER'], true) && is_string($technologyCause)) {
-                if (preg_match('/\bSIP 408\b/i', $technologyCause) === 1) {
+                if (preg_match('/\bSIP 408\b/', $technologyCause) === 1) {
                     return !$ringObserved || (in_array('no_answer', $conditions, true) && $dialStatus === 'NOANSWER');
                 }
-                if (preg_match('/\bSIP (503|504)\b/i', $technologyCause) === 1) {
+                if (preg_match('/\bSIP 480\b/', $technologyCause) === 1) {
+                    return in_array('no_answer', $conditions, true) && $dialStatus === 'NOANSWER';
+                }
+                if (preg_match('/\bSIP (503|504)\b/', $technologyCause) === 1) {
                     return true;
                 }
             }
-            if ($dialStatus === 'NOANSWER' && $hangupCause === 18 && !$ringObserved) {
+            if (!$hasTechnologyResponse && $dialStatus === 'NOANSWER' && $hangupCause === 18 && !$ringObserved) {
                 return true;
             }
-            if ($dialStatus === 'CHANUNAVAIL' && in_array($hangupCause, [20, 38, 41], true)) {
+            if (!$hasTechnologyResponse && $dialStatus === 'CHANUNAVAIL' && in_array($hangupCause, [20, 38, 41], true)) {
                 return true;
             }
-            if ($dialStatus === 'CONGESTION' && in_array($hangupCause, [38, 41, 42, 102], true)) {
+            if (!$hasTechnologyResponse && $dialStatus === 'CONGESTION' && in_array($hangupCause, [38, 41, 42, 102], true)) {
                 return true;
             }
         }
@@ -80,24 +94,23 @@ final class FailoverPolicy
         foreach ($fields as $field) {
             $configuration[$field] = (string) ($control[$field] ?? '');
         }
+        $configuration['failover_number'] = self::normaliseUkTelephoneNumber((string) ($control['failover_number'] ?? '')) ?? '';
 
         return hash('sha256', json_encode([
             'module_version' => self::MODULE_VERSION,
             'control' => $configuration,
             'runtime' => self::canonicalise($runtimeConfiguration),
-        ], JSON_UNESCAPED_SLASHES) ?: '');
+        ], JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE) ?: '');
     }
 
     public static function effectiveRouteMetadata(array $control, object $core, ?array $failoverDestination = null): array
     {
-        $primary = !empty($control['primary_trunk_id'])
-            ? $core->getTrunkByID((int) $control['primary_trunk_id'])
-            : false;
-        $primaryDialRules = !empty($control['primary_trunk_id'])
-            ? $core->getTrunkDialRulesByID((int) $control['primary_trunk_id'])
-            : [];
+        $primaryTrunkId = filter_var((string) ($control['primary_trunk_id'] ?? ''), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        $primary = $primaryTrunkId !== false ? $core->getTrunkByID($primaryTrunkId) : false;
+        $primaryDialRules = $primaryTrunkId !== false ? $core->getTrunkDialRulesByID($primaryTrunkId) : [];
         $failoverType = (string) ($control['failover_type'] ?? 'number');
-        $routeId = $failoverType === 'number' ? (int) ($control['outbound_route_id'] ?? 0) : 0;
+        $routeValue = $failoverType === 'number' ? filter_var((string) ($control['outbound_route_id'] ?? ''), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) : false;
+        $routeId = $routeValue !== false ? $routeValue : 0;
         $route = null;
         foreach ($core->getAllRoutes() as $candidate) {
             if ((int) ($candidate['route_id'] ?? 0) === $routeId) {
@@ -117,8 +130,10 @@ final class FailoverPolicy
                     'tech' => $trunk['tech'] ?? '',
                     'channelid' => $trunk['channelid'] ?? '',
                     'disabled' => $trunk['disabled'] ?? '',
+                    'dialoutprefix' => $trunk['dialoutprefix'] ?? '',
                     'maxchans' => $trunk['maxchans'] ?? '',
                     'continue' => $trunk['continue'] ?? '',
+                    'dial_rules' => $core->getTrunkDialRulesByID((int) $trunkId),
                 ];
             }
         }
@@ -137,8 +152,10 @@ final class FailoverPolicy
             ] : null,
             'primary_dial_rules' => is_array($primaryDialRules) ? $primaryDialRules : [],
             'route' => $route,
+            'route_dial_rules' => is_array($route['dialrules'] ?? null) ? $route['dialrules'] : ($route['route_dial_rules'] ?? []),
             'patterns' => is_array($patterns) ? $patterns : [],
             'trunks' => $trunks,
+            'local_dids' => self::canonicalise($core->getAllDIDs()),
             'failover_destination' => self::canonicalise($failoverDestination),
         ];
     }
@@ -164,8 +181,16 @@ final class FailoverPolicy
             return false;
         }
 
-        $pattern = ltrim($pattern, '_');
+        if ($pattern === '') {
+            return false;
+        }
+        if ($pattern[0] === '_') {
+            $pattern = substr($pattern, 1);
+        } elseif (preg_match('/[XZN\[\].!]/', $pattern) !== 1) {
+            return preg_match('/^\+?\d+$/', $pattern) === 1 && $number === $pattern;
+        }
         $regex = '';
+        $waitsForMore = false;
         $length = strlen($pattern);
         for ($index = 0; $index < $length; $index++) {
             $character = $pattern[$index];
@@ -176,9 +201,16 @@ final class FailoverPolicy
             } elseif ($character === 'N') {
                 $regex .= '[2-9]';
             } elseif ($character === '.') {
+                if ($index !== $length - 1) {
+                    return false;
+                }
                 $regex .= '[0-9]+';
             } elseif ($character === '!') {
+                if ($index !== $length - 1) {
+                    return false;
+                }
                 $regex .= '[0-9]*';
+                $waitsForMore = true;
             } elseif ($character === '[') {
                 $close = strpos($pattern, ']', $index + 1);
                 if ($close === false) {
@@ -197,7 +229,7 @@ final class FailoverPolicy
             }
         }
 
-        return preg_match('/^' . $regex . '$/', $number) === 1;
+        return preg_match('/^' . $regex . '$/', $number) === 1 && !$waitsForMore;
     }
 
     public static function routePreservesUkDestination(int $routeId, string $number, object $core): bool
@@ -207,62 +239,111 @@ final class FailoverPolicy
             return false;
         }
 
-        $routeNumbers = [];
+        $matchesRoute = false;
         foreach ($core->getRoutePatternsByID($routeId) as $pattern) {
             if (!empty($pattern['match_cid'])) {
                 continue;
             }
             $dialPattern = (string) ($pattern['match_pattern_prefix'] ?? '') . (string) ($pattern['match_pattern_pass'] ?? '');
-            if (!self::matchesAsteriskPattern($canonicalNumber, $dialPattern)) {
-                continue;
+            if (self::matchesAsteriskPattern($canonicalNumber, $dialPattern)) {
+                $matchesRoute = true;
+                break;
             }
-            $prefix = (string) ($pattern['match_pattern_prefix'] ?? '');
-            $offset = strlen(preg_replace('/\[[^\]]*\]/', 'X', $prefix) ?? $prefix);
-            $routeNumber = (string) ($pattern['prepend_digits'] ?? '') . substr($canonicalNumber, $offset);
-            if (self::normaliseUkTelephoneNumber($routeNumber) !== $canonicalNumber) {
-                return false;
-            }
-            $routeNumbers[] = $routeNumber;
         }
-        if (!$routeNumbers) {
+        if (!$matchesRoute) {
             return false;
         }
 
         $trunkIds = $core->getRouteTrunksByID($routeId);
-        $enabledTrunkFound = false;
         foreach (is_array($trunkIds) ? $trunkIds : [] as $trunkId) {
             $trunk = $core->getTrunkByID((int) $trunkId);
             if (!is_array($trunk) || self::isTrunkDisabled($trunk['disabled'] ?? '')) {
                 continue;
             }
-            $enabledTrunkFound = true;
-            foreach ($routeNumbers as $routeNumber) {
-                $dialRuleMatched = false;
-                foreach ($core->getTrunkDialRulesByID((int) $trunkId) as $dialRule) {
-                    if (!empty($dialRule['match_cid'])) {
-                        continue;
-                    }
-                    $dialPattern = (string) ($dialRule['match_pattern_prefix'] ?? '') . (string) ($dialRule['match_pattern_pass'] ?? '');
-                    if (!self::matchesAsteriskPattern($routeNumber, $dialPattern)) {
-                        continue;
-                    }
-                    $dialRuleMatched = true;
-                    $prefix = (string) ($dialRule['match_pattern_prefix'] ?? '');
-                    $offset = strlen(preg_replace('/\[[^\]]*\]/', 'X', $prefix) ?? $prefix);
-                    $trunkNumber = (string) ($dialRule['prepend_digits'] ?? '') . substr($routeNumber, $offset);
-                    $outboundPrefix = (string) ($trunk['dialoutprefix'] ?? '');
-                    if (self::normaliseUkTelephoneNumber($outboundPrefix . $trunkNumber) !== $canonicalNumber) {
-                        return false;
-                    }
-                    break;
-                }
-                if (!$dialRuleMatched && self::normaliseUkTelephoneNumber((string) ($trunk['dialoutprefix'] ?? '') . $routeNumber) !== $canonicalNumber) {
-                    return false;
-                }
+            // Core owns the actual rewrite; this only establishes route eligibility.
+            return true;
+        }
+
+        return false;
+    }
+
+    public static function outboundRouteEligible(int $routeId, string $number, int $primaryTrunkId, object $core): bool
+    {
+        $canonicalNumber = self::normaliseUkTelephoneNumber($number);
+        if ($routeId < 1 || $primaryTrunkId < 1 || $canonicalNumber === null) {
+            return false;
+        }
+
+        $route = null;
+        foreach ($core->getAllRoutes() as $candidate) {
+            if ((int) ($candidate['route_id'] ?? 0) === $routeId) {
+                $route = $candidate;
+                break;
+            }
+        }
+        if (!is_array($route)
+            || trim((string) ($route['password'] ?? '')) !== ''
+            || !empty($route['time_group_id'])
+            || !empty($route['emergency_route'])
+            || trim((string) ($route['dest'] ?? '')) !== '') {
+            return false;
+        }
+
+        $matchesNumber = false;
+        foreach ($core->getRoutePatternsByID($routeId) as $pattern) {
+            if (!empty($pattern['match_cid'])) {
+                continue;
+            }
+            $dialPattern = (string) ($pattern['match_pattern_prefix'] ?? '') . (string) ($pattern['match_pattern_pass'] ?? '');
+            if (self::matchesAsteriskPattern($canonicalNumber, $dialPattern)) {
+                $matchesNumber = true;
+                break;
+            }
+        }
+        if (!$matchesNumber) {
+            return false;
+        }
+
+        $trunkIds = $core->getRouteTrunksByID($routeId);
+        if (!is_array($trunkIds) || !$trunkIds) {
+            return false;
+        }
+        foreach ($trunkIds as $trunkId) {
+            if ((int) $trunkId === $primaryTrunkId) {
+                return false;
             }
         }
 
-        return $enabledTrunkFound;
+        if (!self::routePreservesUkDestination($routeId, $canonicalNumber, $core)) {
+            return false;
+        }
+        foreach ($trunkIds as $trunkId) {
+            $trunk = $core->getTrunkByID((int) $trunkId);
+            if (is_array($trunk) && !self::isTrunkDisabled($trunk['disabled'] ?? '')) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public static function matchesLocalInboundDid(string $number, object $core): bool
+    {
+        $dids = $core->getAllDIDs();
+        if (!is_array($dids)) {
+            return true;
+        }
+        foreach ($dids as $did) {
+            if (!is_array($did)) {
+                return true;
+            }
+            $pattern = (string) ($did['extension'] ?? '');
+            if ($pattern !== '' && (self::normaliseUkTelephoneNumber($pattern) === $number
+                || self::matchesAsteriskPattern($number, $pattern))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static function isTrunkDisabled($value): bool

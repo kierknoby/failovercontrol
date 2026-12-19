@@ -47,5 +47,8 @@ Schema::install($database);
 $indexes = $database->query('PRAGMA index_list(failovercontrol_controls)')->fetchAll(PDO::FETCH_ASSOC);
 $assertSame(true, in_array('failovercontrol_outbound_route', array_column($indexes, 'name'), true), 'Retry did not repair a missing route index');
 $assertSame(true, Schema::isReady($database), 'Schema readiness check failed after installation');
+$database->exec('ALTER TABLE failovercontrol_controls RENAME TO failovercontrol_complete');
+$database->exec('CREATE TABLE failovercontrol_controls (id CHAR(36) NOT NULL PRIMARY KEY, name VARCHAR(80) NOT NULL)');
+$assertSame(false, Schema::isReady($database), 'Partially migrated schema was incorrectly recognised as ready');
 
 echo "Failover schema contracts passed\n";

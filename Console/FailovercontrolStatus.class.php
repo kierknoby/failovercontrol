@@ -33,17 +33,18 @@ class FailovercontrolStatus extends Command
             $table = new Table($output);
             $table->setHeaders([_('ID'), _('Name'), _('Failover'), _('Status'), _('Detail')]);
             foreach ($statuses as $status) {
-                $table->addRow([$status['id'], $status['name'], $status['enabled'], $status['status'], $status['detail']]);
+                $table->addRow([$status['id'], $status['name'], $status['enabled'], $status['label'] ?? $status['status'], $status['detail']]);
             }
             $table->render();
         }
 
+        $validStatus = true;
         foreach ($statuses as $status) {
-            if (!in_array($status['status'], ['Control Enabled', 'Control Disabled'], true)) {
-                return Command::FAILURE;
+            if (!in_array($status['status'], ['enabled', 'disabled'], true)) {
+                $validStatus = false;
             }
         }
 
-        return Command::SUCCESS;
+        return $validStatus ? Command::SUCCESS : Command::FAILURE;
     }
 }

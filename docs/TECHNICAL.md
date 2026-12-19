@@ -10,7 +10,7 @@ The primary remains enabled PJSIP only. A nonzero ring limit sets `TRUNK_RING_TI
 
 ## Failover Targets
 
-The UK number target calls `Local/<national-number>@outrt-<id>/n` to preserve Core route/trunk handling. Validation checks matching patterns, enabled trunks and destination-preserving route/trunk dial rules; password, time-group, emergency and chained-destination routes are rejected.
+The UK number target calls `Local/<national-number>@outrt-<id>/n` to preserve Core route/trunk handling. Validation checks the selected route's matching non-caller-ID pattern, an enabled trunk, and excludes password, time-group, emergency and chained-destination routes. It also excludes the supervised primary trunk from the selected route to avoid an established retry of the failed trunk. The module does not emulate Core's route/trunk prefix, account-code or dial-rule transformations and does not verify the final transmitted destination; administrators must inspect the selected Core route and confirm its dial string independently.
 
 An enabled non-ENUM Core trunk target transfers to `ext-trunk,<id>,1`. A Miscellaneous Destination target transfers to `ext-miscdests,<id>,1`, whose native dialplan executes the saved `destdial` through `from-internal`. Neither native transfer is supervised again by this module. The destination manager's `failovercontrol_check_destinations()` callback reports native targets as dependencies. Control deletion and module disable/uninstall continue to use `FreePBX::Destinations()->getAllInUseDestinations()`.
 
@@ -29,7 +29,7 @@ The primary trunk cannot also be its own trunk failover destination. Numeric loc
 | `BUSY` | Does not qualify | Qualifies only when selected | Does not qualify |
 | `ANSWER`, `CANCEL`, unknown/rejected causes | Does not qualify | Does not qualify | Does not qualify |
 
-Unavailable cause pairs are `NOANSWER/18` only without ringing, `CHANUNAVAIL/20,38,41`, and `CONGESTION/38,41,42,102`. SIP 408, 503 and 504 are considered only for `CHANUNAVAIL`, `CONGESTION` and `NOANSWER`. The key list from `HANGUPCAUSE_KEYS()` is stored in `FC_PEERS`, then `CUT(FC_PEERS,\,,1)` selects its first channel. `CUT()` takes a variable name, not the expanded list. `HANGUPCAUSE(channel,tech)` reads that channel's technology cause when available. This assumes one primary dialled channel; confirm the selected cause on the target Core/PJSIP build.
+Unavailable cause pairs are `NOANSWER/18` only without ringing, `CHANUNAVAIL/20,38,41`, and `CONGESTION/38,41,42,102`. SIP 408, 503 and 504 are considered only for `CHANUNAVAIL`, `CONGESTION` and `NOANSWER`. The module clears module-owned result variables, `DIALSTATUS`, `RINGTIME` and hangup-cause state before the attempt; cause records are examined only when `HANGUPCAUSE_KEYS()` contains exactly one channel. Multiple or malformed keys fail closed to primary Core failure handling. Technology SIP evidence takes precedence: 401/403/603 and unknown SIP responses cannot be overridden by a numeric allowlisted cause; SIP 408 follows the ringing rule and SIP 503/504 qualify as unavailable. `HANGUPCAUSE(channel,tech)` is read only for the sole channel. Actual Asterisk 20/22 behavior still requires isolated live validation.
 
 An observed SIP 408 after ringing takes the dedicated timeout-after-ringing branch; numeric cause codes do not override it. Numeric cause 34 alone remains excluded because it is ambiguous. Asterisk mappings vary by driver and signalling path; the allowlist needs live confirmation on the target build. Explicit SIP rejection is not an independent selected condition; an ordinary `NOANSWER` or `BUSY` result is still governed by its own setting.
 
@@ -39,7 +39,7 @@ When Unavailable and No Answer are both selected, the unavailable classifier can
 
 The PDO repository uses prepared statements and stable UUIDv4 identifiers. Schema migration adds `failover_type` (default `number`) and `failover_destination_id` without clearing existing numbers, routes or condition settings. MySQL/MariaDB migrations and indexes are idempotent; SQLite is used only for contract tests.
 
-The development version is 0.2.1 in both `module.xml` and `FailoverPolicy::MODULE_VERSION`. The earlier 0.1.0 review archive contained implementation version 0.2.0.
+The development version is 0.3.0 in both `module.xml` and `FailoverPolicy::MODULE_VERSION`. This is a development milestone, not a release-readiness or live-compatibility claim.
 
 The status verifier compares saved control fields and current Core trunk/route/target metadata with the fingerprint in the active, non-routing status extension. That fingerprint records the settings used during generation; it is not proof that the routing instructions remain intact. The verifier therefore also checks the active control's complete ordered instruction list, consecutive priorities and labels, including `test_timeout` and `test_timeout_after_ringing`. It accepts Asterisk application-name case differences, not changed arguments, extra calls or arbitrary routing. Disabled controls must contain the primary-only path with no number or native fallback.
 

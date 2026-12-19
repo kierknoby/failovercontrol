@@ -95,16 +95,32 @@ function failovercontrol_get_config(string $engine): void
 
     $context = 'app-failovercontrol';
     foreach ($controls as $control) {
-        $id = $control['id'];
-        $trunk = $control['primary_trunk_id'] ? \FreePBX::Core()->getTrunkByID((int) $control['primary_trunk_id']) : false;
-        $endpoint = is_array($trunk) && strtolower((string) ($trunk['tech'] ?? '')) === 'pjsip'
-            ? (string) ($trunk['channelid'] ?? '')
-            : '';
-        if ($endpoint === '' || !preg_match('/^[A-Za-z0-9_.!:+-]+$/', $endpoint)
-            || \FailoverControl\FailoverPolicy::isTrunkDisabled($trunk['disabled'] ?? '')) {
+        try {
+            failovercontrol_add_control_dialplan($control, $ext, $context);
+        } catch (\Throwable $exception) {
+            error_log('Failover Control could not resolve control ' . (string) ($control['id'] ?? 'unknown') . ': ' . $exception->getMessage());
+            $id = (string) ($control['id'] ?? '');
+            if (preg_match('/^[a-f0-9-]{36}$/i', $id) === 1) {
+                $ext->add($context, $id, '', new ext_noop('FAILOVERCONTROL:' . $id . ':dependency-error:fallback-suppressed:UID:${UNIQUEID}'));
+                $ext->add($context, $id, '', new ext_hangup(3));
+            }
+        }
+    }
+}
+
+function failovercontrol_add_control_dialplan(array $control, object $ext, string $context): void
+{
+    $id = $control['id'];
+    $primaryTrunkId = filter_var((string) ($control['primary_trunk_id'] ?? ''), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+    $trunk = $primaryTrunkId !== false ? \FreePBX::Core()->getTrunkByID($primaryTrunkId) : false;
+    $endpoint = is_array($trunk) && strtolower((string) ($trunk['tech'] ?? '')) === 'pjsip'
+        ? (string) ($trunk['channelid'] ?? '')
+        : '';
+    if ($endpoint === '' || !preg_match('/^[A-Za-z0-9_.!:+-]+$/', $endpoint)
+        || \FailoverControl\FailoverPolicy::isTrunkDisabled($trunk['disabled'] ?? '')) {
             $ext->add($context, $id, '', new ext_noop('Failover Control: primary PJSIP trunk is not configured'));
             $ext->add($context, $id, '', new ext_hangup(3));
-            continue;
+            return;
         }
 
         $statusExtension = 'fc-status-' . $id;
@@ -114,49 +130,23 @@ function failovercontrol_get_config(string $engine): void
         $failoverTarget = null;
         $routeReady = false;
         if ($failoverType === 'number') {
-            $selectedRoute = null;
-            foreach (\FreePBX::Core()->getAllRoutes() as $route) {
-                if ((int) ($route['route_id'] ?? 0) === (int) ($control['outbound_route_id'] ?? 0)) {
-                    $selectedRoute = $route;
-                    break;
-                }
-            }
-            $routeReady = is_array($selectedRoute)
-                && trim((string) ($selectedRoute['password'] ?? '')) === ''
-                && empty($selectedRoute['time_group_id'])
-                && empty($selectedRoute['emergency_route'])
-                && trim((string) ($selectedRoute['dest'] ?? '')) === ''
-                && \FailoverControl\FailoverPolicy::routePreservesUkDestination((int) $control['outbound_route_id'], (string) $control['failover_number'], \FreePBX::Core());
-            if ($routeReady) {
-                $numberMatchesRoute = false;
-                foreach (\FreePBX::Core()->getRoutePatternsByID((int) $control['outbound_route_id']) as $pattern) {
-                    if (!empty($pattern['match_cid'])) {
-                        continue;
-                    }
-                    $routePattern = (string) ($pattern['match_pattern_prefix'] ?? '') . (string) ($pattern['match_pattern_pass'] ?? '');
-                    if (\FailoverControl\FailoverPolicy::matchesAsteriskPattern((string) $control['failover_number'], $routePattern)) {
-                        $numberMatchesRoute = true;
-                        break;
-                    }
-                }
-                $routeReady = $numberMatchesRoute;
-            }
-            if ($routeReady) {
-                $routeReady = false;
-                foreach (\FreePBX::Core()->getRouteTrunksByID((int) $control['outbound_route_id']) as $routeTrunkId) {
-                    $routeTrunk = \FreePBX::Core()->getTrunkByID((int) $routeTrunkId);
-                    if (is_array($routeTrunk) && !\FailoverControl\FailoverPolicy::isTrunkDisabled($routeTrunk['disabled'] ?? '')) {
-                        $routeReady = true;
-                        break;
-                    }
-                }
-            }
-        } elseif ($failoverType === 'trunk' && ctype_digit($failoverDestinationId) && (int) $failoverDestinationId > 0) {
+            $routeId = filter_var((string) ($control['outbound_route_id'] ?? ''), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            $routeReady = \FailoverControl\FailoverPolicy::outboundRouteEligible(
+                $routeId !== false ? $routeId : 0,
+                (string) ($control['failover_number'] ?? ''),
+                $primaryTrunkId !== false ? $primaryTrunkId : 0,
+                \FreePBX::Core()
+            ) && !\FailoverControl\FailoverPolicy::matchesLocalInboundDid(
+                (string) ($control['failover_number'] ?? ''),
+                \FreePBX::Core()
+            );
+        } elseif ($failoverType === 'trunk' && ctype_digit($failoverDestinationId)
+            && filter_var($failoverDestinationId, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) !== false) {
             $destinationTrunk = \FreePBX::Core()->getTrunkByID((int) $failoverDestinationId);
             if (is_array($destinationTrunk)
                 && strtolower((string) ($destinationTrunk['tech'] ?? '')) !== 'enum'
                 && !\FailoverControl\FailoverPolicy::isTrunkDisabled($destinationTrunk['disabled'] ?? '')
-                && (int) $failoverDestinationId !== (int) $control['primary_trunk_id']) {
+                && (int) $failoverDestinationId !== ($primaryTrunkId !== false ? $primaryTrunkId : 0)) {
                 $failoverDestination = [
                     'trunkid' => $destinationTrunk['trunkid'] ?? $failoverDestinationId,
                     'tech' => $destinationTrunk['tech'] ?? '',
@@ -170,11 +160,15 @@ function failovercontrol_get_config(string $engine): void
                 ];
                 $failoverTarget = ['context' => 'ext-trunk', 'extension' => (int) $failoverDestinationId];
             }
-        } elseif ($failoverType === 'misc_destination' && ctype_digit($failoverDestinationId) && (int) $failoverDestinationId > 0) {
+        } elseif ($failoverType === 'misc_destination' && ctype_digit($failoverDestinationId)
+            && filter_var($failoverDestinationId, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]) !== false) {
             $registeredDestinations = \FreePBX::Destinations()->getModuleDestinations('miscdests');
             $destinationString = 'ext-miscdests,' . (int) $failoverDestinationId . ',1';
             $isRegistered = false;
             foreach (is_array($registeredDestinations) ? $registeredDestinations : [] as $registeredDestination) {
+                if (!is_array($registeredDestination)) {
+                    continue;
+                }
                 if ((string) ($registeredDestination['destination'] ?? '') === $destinationString) {
                     $isRegistered = true;
                     break;
@@ -187,8 +181,12 @@ function failovercontrol_get_config(string $engine): void
                     ? $miscDestinationResult
                     : ($miscDestinationResult[0] ?? null);
             }
+            $miscNumber = is_array($miscDestination)
+                ? \FailoverControl\FailoverPolicy::normaliseUkTelephoneNumber((string) ($miscDestination['destdial'] ?? ''))
+                : null;
             if (is_array($miscDestination) && (int) ($miscDestination['id'] ?? 0) === (int) $failoverDestinationId
-                && trim((string) ($miscDestination['destdial'] ?? '')) !== '') {
+                && trim((string) ($miscDestination['destdial'] ?? '')) !== ''
+                && ($miscNumber === null || !\FailoverControl\FailoverPolicy::matchesLocalInboundDid($miscNumber, \FreePBX::Core()))) {
                 $failoverDestination = [
                     'id' => $miscDestination['id'],
                     'description' => $miscDestination['description'] ?? '',
@@ -211,15 +209,25 @@ function failovercontrol_get_config(string $engine): void
         $ext->add($context, $id, '', new ext_gotoif('$["${FC_DID}" != "${FROM_DID}"]', 'invalid_did'));
         $timeout = (int) $control['ring_timeout'];
         if ($timeout > 0) {
+            $ext->add($context, $id, '', new ext_setvar('FC_PRIOR_RING_TIMER', '${TRUNK_RING_TIMER}'));
             $ext->add($context, $id, '', new ext_setvar('TRUNK_RING_TIMER', (string) $timeout));
         }
+        $ext->add($context, $id, '', new ext_setvar('RINGTIME', ''));
         $ext->add($context, $id, '', new ext_setvar('DIALSTATUS', ''));
+        $ext->add($context, $id, '', new ext_setvar('FC_TECH_CAUSE', ''));
+        $ext->add($context, $id, '', new ext_setvar('FC_AST_CAUSE', ''));
+        $ext->add($context, $id, '', new ext_setvar('FC_PEERS', ''));
+        $ext->add($context, $id, '', new ext_setvar('FC_PEER', ''));
         $ext->add($context, $id, '', new extension('HangupCauseClear()'));
+        $ext->add($context, $id, '', new ext_noop('FAILOVERCONTROL:' . $id . ':primary-attempt:UID:${UNIQUEID}'));
         $ext->add($context, $id, '', new ext_macro('dialout-trunk', (int) $control['primary_trunk_id'] . ',${FC_DID},,on'));
+        if ($timeout > 0) {
+            $ext->add($context, $id, '', new ext_setvar('TRUNK_RING_TIMER', '${FC_PRIOR_RING_TIMER}'));
+        }
         $ext->add($context, $id, '', new ext_gotoif('$["${DIALSTATUS}" = "ANSWER"]', 'done'));
 
         $failoverGenerated = (int) $control['enabled'] === 1
-            && ($failoverType === 'number' ? (string) $control['failover_number'] !== '' && $routeReady : $failoverTarget !== null)
+            && ($failoverType === 'number' ? \FailoverControl\FailoverPolicy::normaliseUkTelephoneNumber((string) ($control['failover_number'] ?? '')) !== null && $routeReady : $failoverTarget !== null)
             && \FailoverControl\FailoverPolicy::hasFailureCondition($control);
         if ($failoverGenerated) {
             foreach (\FailoverControl\FailoverPolicy::selectedFailureConditions($control) as $condition) {
@@ -228,22 +236,43 @@ function failovercontrol_get_config(string $engine): void
                     $ext->add($context, $id, '', new ext_gotoif('$["${DIALSTATUS}" = "CONGESTION"]', 'test_unavailable'));
                     $ext->add($context, $id, '', new ext_gotoif('$["${DIALSTATUS}" = "NOANSWER"]', 'test_unavailable'));
                 } elseif ($condition === 'busy') {
-                    $ext->add($context, $id, '', new ext_gotoif('$["${DIALSTATUS}" = "BUSY"]', 'failover'));
+                    $ext->add($context, $id, '', new ext_gotoif('$["${DIALSTATUS}" = "BUSY"]', 'test_busy'));
                 } elseif ($condition === 'no_answer') {
                     if (!in_array('unavailable', \FailoverControl\FailoverPolicy::selectedFailureConditions($control), true)) {
-                        $ext->add($context, $id, '', new ext_gotoif('$["${DIALSTATUS}" = "NOANSWER"]', 'failover'));
+                        $ext->add($context, $id, '', new ext_gotoif('$["${DIALSTATUS}" = "NOANSWER"]', 'test_no_answer'));
                     }
                 }
             }
             $ext->add($context, $id, '', new ext_goto('primary_result'));
+            if (in_array('busy', \FailoverControl\FailoverPolicy::selectedFailureConditions($control), true)) {
+                $ext->add($context, $id, 'test_busy', new ext_setvar('FC_PEERS', '${HANGUPCAUSE_KEYS()}'));
+                $ext->add($context, $id, '', new ext_gotoif('$["${FC_PEERS}" = ""]', 'failover'));
+                $ext->add($context, $id, '', new ext_gotoif('${REGEX("^[^,]+$" ${FC_PEERS})}', 'read_busy_tech_cause', 'primary_result'));
+                $ext->add($context, $id, 'read_busy_tech_cause', new ext_setvar('FC_TECH_CAUSE', '${TOUPPER(${HANGUPCAUSE(${FC_PEERS},tech)})}'));
+                $ext->add($context, $id, '', new ext_gotoif('${REGEX("SIP (401|403|603)" ${FC_TECH_CAUSE})}', 'primary_result', 'failover'));
+            }
+            if (in_array('no_answer', \FailoverControl\FailoverPolicy::selectedFailureConditions($control), true)
+                && !in_array('unavailable', \FailoverControl\FailoverPolicy::selectedFailureConditions($control), true)) {
+                $ext->add($context, $id, 'test_no_answer', new ext_setvar('FC_PEERS', '${HANGUPCAUSE_KEYS()}'));
+                $ext->add($context, $id, '', new ext_gotoif('$["${FC_PEERS}" = ""]', 'failover'));
+                $ext->add($context, $id, '', new ext_gotoif('${REGEX("^[^,]+$" ${FC_PEERS})}', 'read_no_answer_tech_cause', 'primary_result'));
+                $ext->add($context, $id, 'read_no_answer_tech_cause', new ext_setvar('FC_TECH_CAUSE', '${TOUPPER(${HANGUPCAUSE(${FC_PEERS},tech)})}'));
+                $ext->add($context, $id, '', new ext_gotoif('${REGEX("SIP (401|403|603)" ${FC_TECH_CAUSE})}', 'primary_result', 'failover'));
+            }
             if (in_array('unavailable', \FailoverControl\FailoverPolicy::selectedFailureConditions($control), true)) {
                 $ext->add($context, $id, 'test_unavailable', new ext_setvar('FC_PEERS', '${HANGUPCAUSE_KEYS()}'));
-                $ext->add($context, $id, '', new ext_setvar('FC_PEER', '${CUT(FC_PEERS,\\,,1)}'));
-                $ext->add($context, $id, '', new ext_gotoif('$["${FC_PEER}" = ""]', 'cause_only'));
-                $ext->add($context, $id, '', new ext_setvar('FC_TECH_CAUSE', '${HANGUPCAUSE(${FC_PEER},tech)}'));
-                $ext->add($context, $id, '', new ext_gotoif('${REGEX("SIP 408" ${FC_TECH_CAUSE})}', 'test_timeout'));
-                $ext->add($context, $id, '', new ext_gotoif('${REGEX("SIP (503|504)" ${FC_TECH_CAUSE})}', 'failover'));
-                $ext->add($context, $id, 'cause_only', new ext_setvar('FC_AST_CAUSE', '${HANGUPCAUSE}'));
+                $ext->add($context, $id, '', new ext_gotoif('$["${FC_PEERS}" = ""]', 'cause_only'));
+                $ext->add($context, $id, '', new ext_gotoif('${REGEX("^[^,]+$" ${FC_PEERS})}', 'read_tech_cause', 'primary_result'));
+                $ext->add($context, $id, 'read_tech_cause', new ext_setvar('FC_TECH_CAUSE', '${TOUPPER(${HANGUPCAUSE(${FC_PEERS},tech)})}'));
+                $ext->add($context, $id, '', new ext_gotoif('${REGEX("SIP (401|403|603)" ${FC_TECH_CAUSE})}', 'explicit_rejection'));
+                $ext->add($context, $id, '', new ext_gotoif('${REGEX("SIP 408" ${FC_TECH_CAUSE})}', 'test_timeout', 'check_503'));
+                $ext->add($context, $id, 'check_503', new ext_gotoif('${REGEX("SIP (503|504)" ${FC_TECH_CAUSE})}', 'failover', 'check_unknown_sip'));
+                $ext->add($context, $id, 'check_unknown_sip', new ext_gotoif('${REGEX("SIP [0-9][0-9][0-9]" ${FC_TECH_CAUSE})}', 'unknown_sip_response', 'cause_only'));
+                $ext->add($context, $id, 'explicit_rejection', new ext_goto('primary_result'));
+                $ext->add($context, $id, 'unknown_sip_response', new ext_gotoif('$["${DIALSTATUS}" = "BUSY"]', in_array('busy', \FailoverControl\FailoverPolicy::selectedFailureConditions($control), true) ? 'failover' : 'check_unknown_noanswer'));
+                $ext->add($context, $id, 'check_unknown_noanswer', new ext_gotoif('$["${DIALSTATUS}" = "NOANSWER"]', in_array('no_answer', \FailoverControl\FailoverPolicy::selectedFailureConditions($control), true) ? 'failover' : 'primary_result', 'primary_result'));
+                $ext->add($context, $id, 'cause_only', new ext_goto('numeric_cause_check'));
+                $ext->add($context, $id, 'numeric_cause_check', new ext_setvar('FC_AST_CAUSE', '${HANGUPCAUSE}'));
                 $ext->add($context, $id, '', new ext_gotoif('$["${DIALSTATUS}" = "NOANSWER" & "${FC_AST_CAUSE}" = "18" & "${RINGTIME}" = ""]', 'failover'));
                 $ext->add($context, $id, '', new ext_gotoif('$["${DIALSTATUS}" = "CHANUNAVAIL" & "${FC_AST_CAUSE}" = "20"]', 'failover'));
                 $ext->add($context, $id, '', new ext_gotoif('$["${DIALSTATUS}" = "CHANUNAVAIL" & ("${FC_AST_CAUSE}" = "38" | "${FC_AST_CAUSE}" = "41")]','failover'));
@@ -260,7 +289,9 @@ function failovercontrol_get_config(string $engine): void
             }
             $ext->add($context, $id, 'failover', new ext_noop('FAILOVERCONTROL:' . $id . ':failover-attempt:DID:${FC_DID}:STATUS:${DIALSTATUS}:CAUSE:${FC_TECH_CAUSE}:UID:${UNIQUEID}'));
             if ($failoverType === 'number') {
-                $ext->add($context, $id, '', new ext_dial('Local/' . $control['failover_number'] . '@outrt-' . (int) $control['outbound_route_id'] . '/n', ',g'));
+                $number = \FailoverControl\FailoverPolicy::normaliseUkTelephoneNumber((string) $control['failover_number']);
+                $routeId = filter_var((string) $control['outbound_route_id'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+                $ext->add($context, $id, '', new ext_dial('Local/' . $number . '@outrt-' . (int) $routeId . '/n', ',g'));
                 $ext->add($context, $id, '', new ext_gotoif('$["${DIALSTATUS}" = "ANSWER"]', 'done'));
                 $ext->add($context, $id, '', new ext_noop('FAILOVERCONTROL:' . $id . ':fallback-result:DID:${FC_DID}:STATUS:${DIALSTATUS}:UID:${UNIQUEID}'));
                 $ext->add($context, $id, '', new ext_goto('generic_failure'));
@@ -281,5 +312,4 @@ function failovercontrol_get_config(string $engine): void
         $ext->add($context, $id, '', new ext_macro('outisbusy'));
         $ext->add($context, $id, '', new extension('Congestion(20)'));
         $ext->add($context, $id, '', new ext_hangup());
-    }
 }

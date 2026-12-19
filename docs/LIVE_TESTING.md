@@ -2,6 +2,8 @@
 
 This runbook is for an isolated test system or an explicitly approved maintenance window. Do not run failure simulations or PSTN calls against a production number without operator approval. The module has not yet passed this procedure.
 
+Run the complete scenario matrix independently on FreePBX 17 with Asterisk 20 and Asterisk 22. For each version record module/Core/Asterisk/PHP versions, selected route/trunk rules, caller ID, received DID, cause variables, call/unique IDs, both-way audio, fallback count, recovery to primary, and the final module status. Include primary answer, transport failure, Busy, ordinary No Answer, SIP rejection, caller cancellation, fallback answer/failure, native trunk handoff, and Miscellaneous Destination handoff. No result from one Asterisk major version establishes the other.
+
 ## Prerequisites And Baseline
 
 1. Use FreePBX 17 with the target Asterisk 20 build and an enabled PJSIP trunk to a test PBX.
@@ -23,13 +25,13 @@ If `fwconsole ma list` or the command syntax differs on the target, use the Modu
 
 ## Installation
 
-1. Place the reviewed 0.2.1 module files in `/var/www/html/admin/modules/failovercontrol/` (or the site's configured equivalent). From a neutral directory, run `fwconsole ma install failovercontrol`, `fwconsole chown` and `fwconsole reload`. Do not run `fwconsole ma installlocal`: it operates on all local modules, not this individual module.
+1. Place the reviewed module files in `/var/www/html/admin/modules/failovercontrol/` (or the site's configured equivalent). From a neutral directory, run `fwconsole ma install failovercontrol`, `fwconsole chown` and `fwconsole reload`. Do not run `fwconsole ma installlocal`: it operates on all local modules, not this individual module.
 2. Enable Failover Control in Module Admin. Do not disable or remove any trunk or existing route.
 3. Apply Config once, in the controlled test environment.
 4. Confirm the menu at **Applications → Failover Control**.
 5. Confirm the provider appears in the Inbound Route **Set Destination** selector. Create a test control, select the existing primary PJSIP trunk, configure an approved UK number and eligible route or select an existing trunk/Miscellaneous Destination, and leave the control disabled initially.
 6. Apply Config and inspect the generated contexts below before directing test calls through them.
-7. Check `fwconsole ma list` and `module.xml` both report 0.2.1. Test a new installation and an upgrade from a backed-up legacy controls table separately; confirm names, numbers, routes and condition settings survive the MariaDB migration and a repeated installation.
+7. Check `fwconsole ma list` and `module.xml` report the same reviewed development version. Test a new installation and an upgrade from a backed-up legacy controls table separately; confirm names, numbers, routes and condition settings survive the MariaDB migration and a repeated installation.
 8. On Add and Edit, switch between all three destination types. Confirm only the relevant fields are visible, unsaved values survive switching, and saving/reopening retains the selected destination. Inactive fields must not block submission.
 
 ## Read-Only Configuration Inspection
@@ -48,7 +50,7 @@ asterisk -rx 'pjsip show endpoint <PRIMARY_PJSIP_ENDPOINT>'
 
 Replace angle-bracketed values with the displayed UUID/IDs; do not type the brackets. The control extension should call Core's `macro-dialout-trunk` with the primary trunk ID and validated `FC_DID`, and should contain the selected failure branches. The primary trunk must not need to appear in an outbound route. The status extension contains the generated fingerprint. Only for a UK-number failover, the selected route context should contain a matching pattern and Core trunk dial invocation. For native failover targets, inspect the selected `ext-trunk` or `ext-miscdests` extension. Confirm that caller-ID handling and any prefixes match the approved test design.
 
-For Unavailable, confirm `HangupCauseClear()` precedes the primary attempt, `FC_PEERS` stores `HANGUPCAUSE_KEYS()`, and `CUT(FC_PEERS,\,,1)` supplies the channel to `HANGUPCAUSE(channel,tech)`. Confirm both labelled timeout branches appear: no observed ringing goes to `failover`; observed ringing goes to `test_timeout_after_ringing`, which checks `DIALSTATUS=NOANSWER` and the selected No Answer setting. With No Answer off, that branch must go to `primary_result` for either outcome.
+For Unavailable, confirm `HangupCauseClear()` and module-owned call-result variable resets precede the primary attempt. Confirm a single cause key is required before reading `HANGUPCAUSE(channel,tech)`; multiple/malformed keys must fail closed rather than selecting the first channel. Confirm technology rejection and unknown SIP responses cannot be overridden by numeric causes. Confirm both labelled timeout branches appear: no observed ringing goes to `failover`; observed ringing goes to `test_timeout_after_ringing`, which checks `DIALSTATUS=NOANSWER` and the selected No Answer setting. The previous Core ring timer must be restored before any fallback attempt.
 
 The module CLI command is intended to be `fwconsole failovercontrol:status`; its discovery must be verified on the target before using it as an operational gate. It should report Unknown/error rather than success when AMI cannot inspect active dialplan.
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.0 - Integration-readiness development milestone
+
+- Share Core route eligibility checks across save/status and dialplan generation; revalidate local DID, route, trunk and native destination dependencies at generation time.
+- Refuse number routes that do not match the selected UK number, have no enabled trunk, or include the failed primary trunk.
+- Leave final route/trunk transformations and account-code prefixes to FreePBX Core; no claim is made that the final transmitted destination was verified.
+- Give explicit SIP rejection and unknown SIP responses precedence over numeric causes; fail closed when cause records are multiple or malformed.
+- Clear stale call-result and ringing state before the primary attempt and restore the prior Core ring timer before failover.
+- Harden administrative field normalization, incomplete-schema recognition, status exception handling and generated route verification.
+- Expand dependency-mutation, call-classification and route-pattern regression coverage.
+- Live FreePBX/Asterisk validation, MariaDB migration validation and package/release readiness remain outstanding.
+
 ## 0.2.1 - Destination field visibility
 
 - Show only the failover fields relevant to the selected destination type when adding or editing a control.

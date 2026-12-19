@@ -9,9 +9,28 @@ if (!function_exists('_')) {
 
 final class FakeCore
 {
-    public function getTrunkByID(int $id): array
+    public array $dids = [];
+    public array $routeTrunks = [5];
+    public array $routePattern = ['match_pattern_prefix' => '', 'match_pattern_pass' => '_0[127]XXXXXXXXX', 'match_cid' => ''];
+    public array $disabledTrunks = [];
+    public array $missingTrunks = [];
+    public bool $missingMiscDestination = false;
+    public string $miscDial = '601';
+    public bool $miscUnregistered = false;
+    public bool $missingPrimary = false;
+    public bool $missingDidLookup = false;
+    public bool $missingRoute = false;
+    public bool $prohibitedRoute = false;
+
+    public function getTrunkByID(int $id): array|false
     {
-        return ['trunkid' => $id, 'tech' => 'pjsip', 'channelid' => $id === 3 ? 'primary-pbx' : 'failover-pbx', 'name' => $id === 3 ? 'Primary PBX' : 'Failover PBX', 'disabled' => 'off'];
+        if ($id === 3 && $this->missingPrimary) {
+            return false;
+        }
+        if (in_array($id, $this->missingTrunks, true)) {
+            return false;
+        }
+        return ['trunkid' => $id, 'tech' => 'pjsip', 'channelid' => $id === 3 ? 'primary-pbx' : 'failover-pbx', 'name' => $id === 3 ? 'Primary PBX' : 'Failover PBX', 'disabled' => in_array($id, $this->disabledTrunks, true) ? 'on' : 'off', 'dialoutprefix' => ''];
     }
 
     public function getTrunkDialRulesByID(int $id): array
@@ -21,17 +40,31 @@ final class FakeCore
 
     public function getAllRoutes(): array
     {
-        return [['route_id' => 7, 'name' => 'UK failover']];
+        if ($this->missingRoute) {
+            return [];
+        }
+        return [['route_id' => 7, 'name' => 'UK failover', 'password' => $this->prohibitedRoute ? '1234' : '', 'time_group_id' => null, 'emergency_route' => '', 'dest' => '', 'route_dial_rules' => $this->prohibitedRoute ? '9*1234' : '']];
     }
 
     public function getRoutePatternsByID(int $id): array
     {
-        return [['match_pattern_prefix' => '', 'match_pattern_pass' => '_0[127]XXXXXXXXX', 'match_cid' => '']];
+        return [$this->routePattern];
     }
 
     public function getRouteTrunksByID(int $id): array
     {
-        return [5];
+        return $this->routeTrunks;
+    }
+
+    public function getAllDIDs(): array|false
+    {
+        return $this->missingDidLookup ? false : $this->dids;
+    }
+
+    public function setMiscDestination(bool $missing, string $dial): void
+    {
+        $this->missingMiscDestination = $missing;
+        $this->miscDial = $dial;
     }
 }
 
@@ -39,8 +72,11 @@ final class FakeMiscDestinations
 {
     public function get(int $id): array|false
     {
+        if (FreePBX::$core->missingMiscDestination) {
+            return false;
+        }
         if ($id === 9) {
-            return [['id' => 9, 'description' => 'Test Misc', 'destdial' => '601']];
+            return [['id' => 9, 'description' => 'Test Misc', 'destdial' => FreePBX::$core->miscDial]];
         }
         return false;
     }
@@ -50,6 +86,9 @@ final class FakeDestinationRegistry
 {
     public function getModuleDestinations(string $module): array
     {
+        if (FreePBX::$core->miscUnregistered) {
+            return [];
+        }
         return $module === 'miscdests'
             ? [
                 ['destination' => 'ext-miscdests,9,1', 'description' => 'Test Misc'],
@@ -88,7 +127,7 @@ final class FreePBX
 
 require_once __DIR__ . '/dialplan_fixture.php';
 
-$generatedShouldFailover = static function (FakeExtensions $ext, string $id, string $status, ?string $techCause, ?int $cause, bool $rang): bool {
+$generatedShouldFailover = static function (FakeExtensions $ext, string $id, string $status, ?string $techCause, ?int $cause, bool $rang, bool $multipleCauseRecords = false): bool {
     $commands = $ext->entries[$id];
     $labels = array_flip(array_filter($ext->labels[$id]));
     $variables = ['DIALSTATUS' => $status, 'RINGTIME' => $rang ? '1' : ''];
@@ -110,8 +149,16 @@ $generatedShouldFailover = static function (FakeExtensions $ext, string $id, str
         $command = $commands[$index] ?? null;
         if ($command instanceof ext_gotoif) {
             $expression = $command->condition;
-            if (preg_match('/^\$\{REGEX\("([^"]+)" \$\{FC_TECH_CAUSE\}\)\}$/', $expression, $match) === 1) {
-                $result = preg_match('/' . $match[1] . '/', $techCause ?? '') === 1;
+            if (preg_match('/^\$\{REGEX\("([^"]+)" \$\{([A-Z_]+)\}\)\}$/', $expression, $match) === 1) {
+                $result = preg_match('/' . $match[1] . '/i', (string) ($variables[$match[2]] ?? '')) === 1;
+            } elseif (preg_match('/^\$\["\$\{([A-Z_]+)\}" = "([^"]*)" & "\$\{([A-Z_]+)\}" = "([^"]*)"\]$/', $expression, $match) === 1) {
+                $result = (string) ($variables[$match[1]] ?? '') === $match[2]
+                    && (string) ($variables[$match[3]] ?? '') === $match[4];
+            } elseif (preg_match('/^\$\["\$\{([A-Z_]+)\}" = "([^"]*)" & \("\$\{([A-Z_]+)\}" = "([^"]*)" \| "\$\{([A-Z_]+)\}" = "([^"]*)"\)\]$/', $expression, $match) === 1) {
+                $result = (string) ($variables[$match[1]] ?? '') === $match[2]
+                    && ((string) ($variables[$match[3]] ?? '') === $match[4] || (string) ($variables[$match[5]] ?? '') === $match[6]);
+            } elseif (preg_match('/^\$\["\$\{([A-Z_]+)\}" = "([^"]*)"\]$/', $expression, $match) === 1) {
+                $result = (string) ($variables[$match[1]] ?? '') === $match[2];
             } else {
                 $expression = preg_replace_callback('/\$\{([A-Z_]+)\}/', static function (array $match) use ($variables): string {
                     if (!array_key_exists($match[1], $variables)) {
@@ -130,18 +177,32 @@ $generatedShouldFailover = static function (FakeExtensions $ext, string $id, str
                 }
             }
             $target = $result ? $command->true : $command->false;
-            $index = $target === false ? $index + 1 : $labels[$target];
+            if ($target === false) {
+                $index++;
+            } elseif (isset($labels[$target])) {
+                $index = $labels[$target];
+            } else {
+                throw new RuntimeException('Generated policy targets a missing label: ' . $target);
+            }
         } elseif ($command instanceof ext_goto) {
             $index = $labels[$command->priority];
         } elseif ($command instanceof ext_setvar) {
-            if ($command->var === 'FC_PEERS' && $command->value === '${HANGUPCAUSE_KEYS()}') {
-                $variables['FC_PEERS'] = $techCause !== null ? 'PJSIP/test,PJSIP/other' : '';
-            } elseif ($command->var === 'FC_PEER' && $command->value === '${CUT(FC_PEERS,\\,,1)}') {
-                $variables['FC_PEER'] = explode(',', $variables['FC_PEERS'])[0];
-            } elseif ($command->var === 'FC_TECH_CAUSE' && $command->value === '${HANGUPCAUSE(${FC_PEER},tech)}') {
-                $variables['FC_TECH_CAUSE'] = $variables['FC_PEER'] === 'PJSIP/test' ? $techCause : '';
+            if ($command->var === 'FC_PEERS' && $command->value === '') {
+                $variables['FC_PEERS'] = '';
+            } elseif ($command->var === 'FC_TECH_CAUSE' && $command->value === '') {
+                $variables['FC_TECH_CAUSE'] = '';
+            } elseif ($command->var === 'FC_AST_CAUSE' && $command->value === '') {
+                $variables['FC_AST_CAUSE'] = '';
+            } elseif ($command->var === 'FC_PEERS' && $command->value === '${HANGUPCAUSE_KEYS()}') {
+                $variables['FC_PEERS'] = $techCause !== null ? ($multipleCauseRecords ? 'PJSIP/test,PJSIP/other' : 'PJSIP/test') : '';
+            } elseif ($command->var === 'FC_TECH_CAUSE' && str_contains($command->value, 'HANGUPCAUSE(${FC_PEERS},tech)')) {
+                $variables['FC_TECH_CAUSE'] = strtoupper($variables['FC_PEERS'] === 'PJSIP/test' ? (string) $techCause : '');
             } elseif ($command->var === 'FC_AST_CAUSE' && $command->value === '${HANGUPCAUSE}') {
                 $variables['FC_AST_CAUSE'] = (string) $cause;
+            } elseif ($command->var === 'TRUNK_RING_TIMER' && $command->value === '${FC_PRIOR_RING_TIMER}') {
+                $variables['TRUNK_RING_TIMER'] = '';
+            } elseif (in_array($command->var, ['FC_PRIOR_RING_TIMER', 'RINGTIME'], true)) {
+                $variables[$command->var] = '';
             } else {
                 throw new RuntimeException('Unhandled dialplan test assignment: ' . $command->output());
             }
@@ -219,14 +280,24 @@ foreach ($ext->entries['11111111-1111-4111-8111-111111111111'] ?? [] as $command
     }
 }
 $assertSame(true, $primaryDial, 'Configured PJSIP primary dial was not generated');
+$primaryMarker = false;
+foreach ($ext->entries['11111111-1111-4111-8111-111111111111'] ?? [] as $command) {
+    $primaryMarker = $primaryMarker || ($command instanceof ext_noop && str_contains($command->data, ':primary-attempt:UID:${UNIQUEID}'));
+}
+$assertSame(true, $primaryMarker, 'Call-correlated primary attempt diagnostic marker was not generated');
 $assertSame(false, in_array(3, FreePBX::Core()->getRouteTrunksByID(7), true), 'Test primary trunk unexpectedly belongs to an outbound route');
 $ringTimer = false;
+$timerRestored = false;
 foreach ($ext->entries['11111111-1111-4111-8111-111111111111'] ?? [] as $command) {
     if ($command instanceof ext_setvar && $command->var === 'TRUNK_RING_TIMER' && $command->value === '45') {
         $ringTimer = true;
     }
+    if ($command instanceof ext_setvar && $command->var === 'TRUNK_RING_TIMER' && $command->value === '${FC_PRIOR_RING_TIMER}') {
+        $timerRestored = true;
+    }
 }
 $assertSame(true, $ringTimer, 'Configured primary timeout was not passed through Core trunk dialling');
+$assertSame(true, $timerRestored, 'Primary ring timer was not restored before the failover attempt');
 $causeClear = false;
 foreach ($ext->entries['11111111-1111-4111-8111-111111111111'] ?? [] as $command) {
     if ($command instanceof extension && $command->data === 'HangupCauseClear()') {
@@ -245,17 +316,6 @@ foreach ($ext->entries['11111111-1111-4111-8111-111111111111'] ?? [] as $index =
     }
 }
 $assertSame(true, $statusClearIndex !== null && $primaryCallIndex !== null && $statusClearIndex < $primaryCallIndex, 'A stale upstream DIALSTATUS can survive a Core return without Dial, such as a channel-limit or hook bypass');
-$causeKeysIndex = null;
-$causePeerIndex = null;
-foreach ($ext->entries['11111111-1111-4111-8111-111111111111'] ?? [] as $index => $command) {
-    if ($command instanceof ext_setvar && $command->var === 'FC_PEERS' && $command->value === '${HANGUPCAUSE_KEYS()}') {
-        $causeKeysIndex = $index;
-    }
-    if ($command instanceof ext_setvar && $command->var === 'FC_PEER' && $command->value === '${CUT(FC_PEERS,\\,,1)}') {
-        $causePeerIndex = $index;
-    }
-}
-$assertSame(true, $causeKeysIndex !== null && $causePeerIndex === $causeKeysIndex + 1, 'CUT must receive the name of the stored cause-key variable, not expanded channel names');
 $assertSame(true, $fallbackDial, 'Enabled control did not generate the selected outbound-route fallback');
 $trunkFallback = false;
 $miscFallback = false;
@@ -271,6 +331,36 @@ foreach ($ext->entries['55555555-5555-4555-8555-555555555555'] ?? [] as $command
 }
 $assertSame(true, $trunkFallback, 'Native failover trunk destination was not generated');
 $assertSame(true, $miscFallback, 'Native Miscellaneous Destination was not generated');
+$coreForMutation = FreePBX::Core();
+$coreForMutation->setMiscDestination(true, '601');
+$ext = new FakeExtensions();
+failovercontrol_get_config('asterisk');
+$missingMiscTransfer = false;
+foreach ($ext->entries['55555555-5555-4555-8555-555555555555'] ?? [] as $command) {
+    $missingMiscTransfer = $missingMiscTransfer || ($command instanceof ext_goto && $command->context === 'ext-miscdests');
+}
+$assertSame(false, $missingMiscTransfer, 'A deleted Miscellaneous Destination still generated a fallback transfer');
+$coreForMutation->missingMiscDestination = false;
+$coreForMutation->miscUnregistered = true;
+$ext = new FakeExtensions();
+failovercontrol_get_config('asterisk');
+$unregisteredMiscTransfer = false;
+foreach ($ext->entries['55555555-5555-4555-8555-555555555555'] ?? [] as $command) {
+    $unregisteredMiscTransfer = $unregisteredMiscTransfer || ($command instanceof ext_goto && $command->context === 'ext-miscdests');
+}
+$assertSame(false, $unregisteredMiscTransfer, 'An unregistered Miscellaneous Destination still generated a fallback transfer');
+$coreForMutation->miscUnregistered = false;
+$coreForMutation->setMiscDestination(false, '07876838629');
+$coreForMutation->dids = [['extension' => '07876838629']];
+$ext = new FakeExtensions();
+failovercontrol_get_config('asterisk');
+$localMiscTransfer = false;
+foreach ($ext->entries['55555555-5555-4555-8555-555555555555'] ?? [] as $command) {
+    $localMiscTransfer = $localMiscTransfer || ($command instanceof ext_goto && $command->context === 'ext-miscdests');
+}
+$assertSame(false, $localMiscTransfer, 'A changed Miscellaneous Destination that dials a local DID still generated a fallback transfer');
+$coreForMutation->setMiscDestination(false, '601');
+$coreForMutation->dids = [];
 foreach (['66666666-6666-4666-8666-666666666666', '77777777-7777-4777-8777-777777777777'] as $invalidControlId) {
     foreach ($ext->entries[$invalidControlId] ?? [] as $command) {
         $assertSame(false, $command instanceof ext_goto && in_array($command->context, ['ext-trunk', 'ext-miscdests'], true), 'Invalid or recursive native destination generated a transfer');
@@ -284,6 +374,15 @@ foreach ($ext->entries['11111111-1111-4111-8111-111111111111'] ?? [] as $command
     }
 }
 $assertSame(true, $loopGuard, 'Inherited recursive-call guard was not generated');
+$assertSame(true, \FailoverControl\FailoverPolicy::matchesLocalInboundDid('07876838629', new class {
+    public function getAllDIDs(): array { return [['extension' => '07876838629']]; }
+}), 'Local DID dependency matcher failed to detect an exact inbound DID');
+$assertSame(true, \FailoverControl\FailoverPolicy::matchesLocalInboundDid('07876838629', new class {
+    public function getAllDIDs(): array { return [['extension' => '_07ZXXXXXXXX']]; }
+}), 'Local DID dependency matcher failed to detect a matching pattern');
+$assertSame(false, \FailoverControl\FailoverPolicy::matchesLocalInboundDid('07876838629', new class {
+    public function getAllDIDs(): array { return [['extension' => '_020NXXXXXXX']]; }
+}), 'Local DID dependency matcher falsely matched an unrelated pattern');
 $didValidation = false;
 foreach ($ext->entries['11111111-1111-4111-8111-111111111111'] ?? [] as $command) {
     if ($command instanceof ext_setvar && $command->var === 'FC_DID' && $command->value === '${FILTER(0-9+,${FROM_DID})}') {
@@ -291,6 +390,100 @@ foreach ($ext->entries['11111111-1111-4111-8111-111111111111'] ?? [] as $command
     }
 }
 $assertSame(true, $didValidation, 'Inbound DID validation did not preserve an optional plus sign');
+$beforeAmbiguousCause = $generatedShouldFailover($ext, '11111111-1111-4111-8111-111111111111', 'CHANUNAVAIL', 'SIP 503 Service Unavailable', 38, false, true);
+$assertSame(false, $beforeAmbiguousCause, 'Ambiguous cause-list handling authorised fallback from an unverified primary channel');
+$assertSame(false, $generatedShouldFailover($ext, '11111111-1111-4111-8111-111111111111', 'CHANUNAVAIL', 'SIP 403 Forbidden', 38, false), 'Explicit SIP rejection was overridden by a numeric transport cause');
+$assertSame(false, $generatedShouldFailover($ext, '11111111-1111-4111-8111-111111111111', 'CHANUNAVAIL', 'SIP 302 Moved Temporarily', 38, false), 'Unknown SIP response was overridden by a numeric transport cause');
+$ext = new FakeExtensions();
+$combinationExt = new FakeExtensions();
+failovercontrol_get_config('asterisk');
+$combinationExt = $ext;
+$assertSame(true, $generatedShouldFailover($combinationExt, $combinationIds[2], 'BUSY', 'SIP 486 Busy Here', 17, false), 'Explicit SIP busy response did not trigger selected busy failover');
+$assertSame(false, $generatedShouldFailover($combinationExt, $combinationIds[2], 'CHANUNAVAIL', 'SIP 408 Request Timeout', 38, false), 'A non-BUSY SIP response triggered selected busy failover');
+$core = FreePBX::Core();
+$core->dids = [['extension' => '07876838629']];
+$ext = new FakeExtensions();
+failovercontrol_get_config('asterisk');
+$localDidFallback = false;
+foreach ($ext->entries['11111111-1111-4111-8111-111111111111'] ?? [] as $command) {
+    $localDidFallback = $localDidFallback || ($command instanceof ext_dial && $command->number === 'Local/07876838629@outrt-7/n');
+}
+$assertSame(false, $localDidFallback, 'A local inbound DID added after saving still generated a number fallback');
+$core->dids = [];
+$core->missingDidLookup = true;
+$ext = new FakeExtensions();
+failovercontrol_get_config('asterisk');
+$unverifiedDidFallback = false;
+foreach ($ext->entries['11111111-1111-4111-8111-111111111111'] ?? [] as $command) {
+    $unverifiedDidFallback = $unverifiedDidFallback || ($command instanceof ext_dial && $command->number === 'Local/07876838629@outrt-7/n');
+}
+$assertSame(false, $unverifiedDidFallback, 'An unavailable inbound DID lookup still generated a fallback');
+$core->missingDidLookup = false;
+$core->routePattern['match_pattern_pass'] = '_020NXXXXXXX';
+$ext = new FakeExtensions();
+failovercontrol_get_config('asterisk');
+$changedRouteFallback = false;
+foreach ($ext->entries['11111111-1111-4111-8111-111111111111'] ?? [] as $command) {
+    $changedRouteFallback = $changedRouteFallback || ($command instanceof ext_dial && $command->number === 'Local/07876838629@outrt-7/n');
+}
+$assertSame(false, $changedRouteFallback, 'A route changed to an unmatched pattern still generated a fallback');
+$core->routePattern['match_pattern_pass'] = '_07[1-57-9]XXXXXXXX';
+$core->missingRoute = true;
+$ext = new FakeExtensions();
+failovercontrol_get_config('asterisk');
+$missingRouteFallback = false;
+foreach ($ext->entries['11111111-1111-4111-8111-111111111111'] ?? [] as $command) {
+    $missingRouteFallback = $missingRouteFallback || ($command instanceof ext_dial && $command->number === 'Local/07876838629@outrt-7/n');
+}
+$assertSame(false, $missingRouteFallback, 'A deleted outbound route still generated a fallback');
+$core->missingRoute = false;
+$core->prohibitedRoute = true;
+$ext = new FakeExtensions();
+failovercontrol_get_config('asterisk');
+$prohibitedRouteFallback = false;
+foreach ($ext->entries['11111111-1111-4111-8111-111111111111'] ?? [] as $command) {
+    $prohibitedRouteFallback = $prohibitedRouteFallback || ($command instanceof ext_dial && $command->number === 'Local/07876838629@outrt-7/n');
+}
+$assertSame(false, $prohibitedRouteFallback, 'A password-protected route still generated a fallback');
+$core->prohibitedRoute = false;
+$core->missingPrimary = true;
+$ext = new FakeExtensions();
+failovercontrol_get_config('asterisk');
+$missingPrimaryFallback = false;
+foreach ($ext->entries['11111111-1111-4111-8111-111111111111'] ?? [] as $command) {
+    $missingPrimaryFallback = $missingPrimaryFallback || ($command instanceof ext_dial && $command->number === 'Local/07876838629@outrt-7/n');
+}
+$assertSame(false, $missingPrimaryFallback, 'A missing primary dependency generated a fallback path');
+$core->missingPrimary = false;
+$core->routeTrunks = [3];
+$ext = new FakeExtensions();
+failovercontrol_get_config('asterisk');
+$primaryRetryFallback = false;
+foreach ($ext->entries['11111111-1111-4111-8111-111111111111'] ?? [] as $command) {
+    $primaryRetryFallback = $primaryRetryFallback || ($command instanceof ext_dial && $command->number === 'Local/07876838629@outrt-7/n');
+}
+$assertSame(false, $primaryRetryFallback, 'A route changed to include the failed primary still generated a fallback');
+$core->routeTrunks = [5];
+$core->disabledTrunks = [5];
+$ext = new FakeExtensions();
+failovercontrol_get_config('asterisk');
+$disabledRouteFallback = false;
+foreach ($ext->entries['11111111-1111-4111-8111-111111111111'] ?? [] as $command) {
+    $disabledRouteFallback = $disabledRouteFallback || ($command instanceof ext_dial && $command->number === 'Local/07876838629@outrt-7/n');
+}
+$assertSame(false, $disabledRouteFallback, 'A disabled route trunk still generated a fallback');
+$core->disabledTrunks = [];
+$core->missingTrunks = [5];
+$ext = new FakeExtensions();
+failovercontrol_get_config('asterisk');
+$missingRouteTrunkFallback = false;
+foreach ($ext->entries['11111111-1111-4111-8111-111111111111'] ?? [] as $command) {
+    $missingRouteTrunkFallback = $missingRouteTrunkFallback || ($command instanceof ext_dial && $command->number === 'Local/07876838629@outrt-7/n');
+}
+$assertSame(false, $missingRouteTrunkFallback, 'A deleted route trunk still generated a fallback');
+$core->missingTrunks = [];
+$ext = new FakeExtensions();
+failovercontrol_get_config('asterisk');
 $answeredGuardIndex = null;
 $firstFailureCheckIndex = null;
 foreach ($ext->entries['11111111-1111-4111-8111-111111111111'] ?? [] as $index => $command) {
@@ -311,12 +504,13 @@ foreach (range(0, 7) as $mask) {
     $extension = $ext->entries[$combinationIds[$mask]] ?? [];
     $assertSame(false, $generatedShouldFailover($ext, $combinationIds[$mask], '', null, null, false), 'Core returning without Dial must not trigger fallback: ' . $mask);
     foreach (['ANSWER', 'CANCEL', 'BUSY', 'NOANSWER', 'CHANUNAVAIL', 'CONGESTION', 'DONTCALL', 'INVALIDARGS'] as $status) {
-        foreach ([null, 'SIP 408 Request Timeout', 'SIP 503 Service Unavailable', 'SIP 504 Gateway Timeout', 'SIP 403 Forbidden', 'SIP 603 Decline', 'SIP 486 Busy Here'] as $techCause) {
+            foreach ([null, 'SIP 408 Request Timeout', 'SIP 480 Temporarily Unavailable', 'SIP 503 Service Unavailable', 'SIP 504 Gateway Timeout', 'SIP 401 Unauthorized', 'SIP 403 Forbidden', 'SIP 603 Decline', 'SIP 486 Busy Here', 'SIP 302 Moved Temporarily'] as $techCause) {
             foreach ([null, 18, 19, 20, 21, 34, 38, 41, 42, 102] as $cause) {
                 foreach ([false, true] as $rang) {
                     $settings = ['enabled' => true, 'on_unavailable' => $hasUnavailable, 'on_busy' => $hasBusy, 'on_no_answer' => $hasNoAnswer];
+                    $testTechCause = is_string($techCause) && str_starts_with($techCause, 'SIP ') ? strtolower($techCause) : $techCause;
                     $assertSame(
-                        \FailoverControl\FailoverPolicy::shouldFailover($status, $techCause, $settings, $cause, $rang),
+                        \FailoverControl\FailoverPolicy::shouldFailover($status, $testTechCause, $settings, $cause, $rang),
                         $generatedShouldFailover($ext, $combinationIds[$mask], $status, $techCause, $cause, $rang),
                         'PHP/generated policy mismatch: ' . json_encode([$mask, $status, $techCause, $cause, $rang])
                     );
@@ -330,7 +524,7 @@ foreach (range(0, 7) as $mask) {
         if ($conditionEndIndex === count($extension) && $command instanceof ext_goto && in_array($command->priority, ['done', 'primary_result'], true)) {
             $conditionEndIndex = $index;
         }
-        if ($classificationIndex === null && $command instanceof ext_setvar && $command->var === 'FC_PEER') {
+        if ($classificationIndex === null && $command instanceof ext_setvar && $command->var === 'FC_PEERS' && $command->value === '${HANGUPCAUSE_KEYS()}') {
             $classificationIndex = $index;
         }
     }
@@ -341,6 +535,12 @@ foreach (range(0, 7) as $mask) {
     $timeoutAfterRingingFalseDestination = null;
     $classifiedNoAnswer = false;
     foreach ($extension as $index => $command) {
+        if ($command instanceof ext_gotoif && str_contains($command->condition, 'SIP (401|403|603)')) {
+            $assertSame(true, in_array($command->true, ['explicit_rejection', 'primary_result'], true), 'Explicit SIP rejection is not given precedence over numeric evidence: ' . $mask);
+        }
+        if ($command instanceof ext_gotoif && str_contains($command->condition, 'SIP [0-9][0-9][0-9]')) {
+            $assertSame(true, in_array($command->true, ['unknown_sip_response', 'primary_result', 'check_busy_sip', 'check_no_answer_sip'], true), 'Unknown SIP response is not kept separate from numeric evidence: ' . $mask);
+        }
         if (!$command instanceof ext_gotoif) {
             continue;
         }
@@ -363,8 +563,8 @@ foreach (range(0, 7) as $mask) {
             $timeoutAfterRingingFalseDestination = $command->false;
         }
     }
-    $assertSame($hasUnavailable ? 'test_unavailable' : ($hasNoAnswer ? 'failover' : null), $noAnswerDestination, 'Generated NOANSWER route differs from selected condition combination: ' . $mask);
-    $assertSame($hasBusy ? 'failover' : null, $busyDestination, 'Generated BUSY route differs from selected condition combination: ' . $mask);
+    $assertSame($hasUnavailable ? 'test_unavailable' : ($hasNoAnswer ? 'test_no_answer' : null), $noAnswerDestination, 'Generated NOANSWER route differs from selected condition combination: ' . $mask);
+    $assertSame($hasBusy ? 'test_busy' : null, $busyDestination, 'Generated BUSY route differs from selected condition combination: ' . $mask);
     if ($hasUnavailable) {
         $assertSame('test_timeout_after_ringing', $timeoutResult, 'SIP 408 after ringing skipped its DIALSTATUS guard: ' . $mask);
         $assertSame($hasNoAnswer ? 'failover' : 'primary_result', $timeoutAfterRingingDestination, 'SIP 408 after ringing did not defer to the independent no-answer setting: ' . $mask);

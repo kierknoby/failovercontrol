@@ -154,6 +154,48 @@ try {
     $assertSame('Head Office', $repository->find($id)['name'], 'Rejected condition settings changed persisted configuration');
 }
 
+foreach ([
+    ['name' => ['malformed']],
+    ['ring_timeout' => '181'],
+    ['enabled' => 'yes'],
+    ['on_busy' => ['1']],
+    ['id' => ['not-a-uuid']],
+] as $malformedField) {
+    $input = [
+        'id' => $id,
+        'name' => 'Must not persist',
+        'primary_trunk_id' => '3',
+        'failover_number' => '07876838629',
+        'enabled' => '0',
+        'ring_timeout' => '0',
+    ];
+    foreach ($malformedField as $key => $value) {
+        $input[$key] = $value;
+    }
+    try {
+        $repository->save($input);
+        throw new RuntimeException('Malformed field was accepted: ' . array_key_first($malformedField));
+    } catch (InvalidArgumentException $exception) {
+        $assertSame('Head Office', $repository->find($id)['name'], 'Malformed input overwrote the existing control');
+    }
+}
+
+try {
+    $repository->save([
+        'id' => $id,
+        'name' => 'Head Office',
+        'primary_trunk_id' => '3',
+        'failover_type' => 'trunk',
+        'failover_trunk_id' => '5',
+        'failover_number' => ['inactive malformed number'],
+        'outbound_route_id' => ['inactive malformed route'],
+        'enabled' => '0',
+        'ring_timeout' => '0',
+    ]);
+} catch (InvalidArgumentException $exception) {
+    throw new RuntimeException('Inactive destination fields influenced storage: ' . $exception->getMessage());
+}
+
 $repository->delete($id);
 $assertSame(null, $repository->find($id), 'Control deletion failed');
 $repository->delete($trunkFailoverId);

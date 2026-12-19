@@ -61,7 +61,7 @@ $failoverType = (string) ($control['failover_type'] ?? 'number');
                 <option value="<?php echo $escape($route['route_id']); ?>" <?php echo (string) ($control['outbound_route_id'] ?? '') === (string) $route['route_id'] ? 'selected' : ''; ?>><?php echo $escape($route['name']); ?></option>
                 <?php endforeach; ?>
             </select>
-            <p class="help-block"><?php echo _('The route must match this UK number. Password-protected, time-conditioned, emergency and chained-destination routes are not supported. Route and trunk dial rules must preserve the same UK destination.'); ?></p>
+            <p class="help-block"><?php echo _('The route must match this UK number and use an enabled trunk other than the primary trunk. Password-protected, time-conditioned, emergency and chained-destination routes are not supported. FreePBX Core controls route/trunk transformations, account prefixes and dialled digits; confirm that the selected route sends the intended number.'); ?></p>
         </div>
         <div class="form-group" data-failover-type="trunk"<?php echo $failoverType !== 'trunk' ? ' hidden' : ''; ?>>
             <label for="fc-failover-trunk"><?php echo _('Existing Trunk'); ?></label>

@@ -32,6 +32,10 @@ final class Schema
                 KEY failovercontrol_outbound_route (outbound_route_id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
             $columns = $database->query('SHOW COLUMNS FROM failovercontrol_controls')->fetchAll(PDO::FETCH_COLUMN);
+            $requiredColumns = ['id', 'name', 'description', 'primary_trunk_id', 'failover_number', 'enabled', 'on_unavailable', 'on_busy', 'on_no_answer', 'ring_timeout', 'updated_at'];
+            if (array_diff($requiredColumns, $columns) !== []) {
+                throw new \RuntimeException('Failover Control schema is missing required legacy columns; refusing an unsafe partial migration.');
+            }
         } elseif ($driver === 'sqlite') {
             $database->exec("CREATE TABLE IF NOT EXISTS failovercontrol_controls (
                 id CHAR(36) NOT NULL PRIMARY KEY,
@@ -91,8 +95,18 @@ final class Schema
     public static function isReady(PDO $database): bool
     {
         try {
-            $database->query('SELECT id FROM failovercontrol_controls LIMIT 0');
-            return true;
+            $driver = (string) $database->getAttribute(PDO::ATTR_DRIVER_NAME);
+            if (!in_array($driver, ['mysql', 'sqlite'], true)) {
+                return false;
+            }
+            $columns = $driver === 'mysql'
+                ? $database->query('SHOW COLUMNS FROM failovercontrol_controls')->fetchAll(PDO::FETCH_COLUMN)
+                : array_column($database->query('PRAGMA table_info(failovercontrol_controls)')->fetchAll(PDO::FETCH_ASSOC), 'name');
+            return array_diff([
+                'id', 'name', 'description', 'primary_trunk_id', 'outbound_route_id', 'failover_type',
+                'failover_destination_id', 'failover_number', 'enabled', 'on_unavailable', 'on_busy',
+                'on_no_answer', 'ring_timeout', 'updated_at',
+            ], $columns) === [];
         } catch (\Throwable $exception) {
             return false;
         }
